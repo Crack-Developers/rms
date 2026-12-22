@@ -1,0 +1,34 @@
+# Reference artifacts (do not commit)
+_reference/
+
+# Environment
+.env
+backend/.env
+
+# Databases
+*.db
+*.db-shm
+*.db-wal
+backend/data/
+database/*.db
+
+# Node
+node_modules/
+backend/dist/
+backend/logs/
+
+# Flutter
+frontend/.dart_tool/
+frontend/build/
+frontend/.flutter-plugins
+frontend/.flutter-plugins-dependencies
+frontend/linux/flutter/ephemeral/
+frontend/windows/flutter/ephemeral/
+
+# Build outputs
+dist/
+*.apk
+
+# OS / IDE
+.DS_Store
+*.log

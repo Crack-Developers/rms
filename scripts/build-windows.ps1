@@ -1,6 +1,6 @@
 ﻿$ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$AppVersion = "1.0.1"
+$AppVersion = "1.0.2"
 $DistDir = Join-Path $RootDir "dist"
 $StageDir = Join-Path $DistDir "CampBeeRMS"
 

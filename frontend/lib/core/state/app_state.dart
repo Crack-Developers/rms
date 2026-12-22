@@ -76,6 +76,7 @@ class SessionState {
   }
 }
 
+final cliServerUrlProvider = Provider<String?>((ref) => null);
 final apiClientProvider = Provider<ApiClient>((ref) => ApiClient());
 final socketServiceProvider = Provider<SocketService>((ref) {
   final svc = SocketService();
@@ -84,11 +85,15 @@ final socketServiceProvider = Provider<SocketService>((ref) {
 });
 
 final sessionProvider = StateNotifierProvider<SessionController, SessionState>((ref) {
-  return SessionController(ref.read(apiClientProvider), ref.read(socketServiceProvider));
+  return SessionController(
+    ref.read(apiClientProvider),
+    ref.read(socketServiceProvider),
+    cliServerUrl: ref.read(cliServerUrlProvider),
+  );
 });
 
 class SessionController extends StateNotifier<SessionState> {
-  SessionController(this._api, this._socket) : super(const SessionState()) {
+  SessionController(this._api, this._socket, {this.cliServerUrl}) : super(const SessionState()) {
     _socket.connectionChanges.listen((connected) {
       state = state.copyWith(socketConnected: connected);
     });
@@ -101,6 +106,7 @@ class SessionController extends StateNotifier<SessionState> {
 
   final ApiClient _api;
   final SocketService _socket;
+  final String? cliServerUrl;
 
   static const _kServerUrlKey = 'campbee_server_url';
   static const _kTokenKey = 'campbee_auth_token';
@@ -109,7 +115,9 @@ class SessionController extends StateNotifier<SessionState> {
     state = state.copyWith(loading: true, clearError: true);
     try {
       final prefs = await SharedPreferences.getInstance();
-      final savedUrl = prefs.getString(_kServerUrlKey) ?? 'http://127.0.0.1:3001';
+      final savedUrl = (cliServerUrl != null && cliServerUrl!.isNotEmpty)
+          ? cliServerUrl!
+          : (prefs.getString(_kServerUrlKey) ?? 'http://127.0.0.1:3001');
       final savedToken = prefs.getString(_kTokenKey);
       _api.setBaseUrl(savedUrl);
 

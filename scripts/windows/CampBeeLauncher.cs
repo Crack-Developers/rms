@@ -12,7 +12,8 @@ namespace CampBeeLauncher
 {
     internal static class Program
     {
-        private const string HealthUrl = "http://127.0.0.1:3001/health";
+        private const int DefaultPort = 3001;
+        private static readonly int[] CandidatePorts = new[] { 3001, 3011, 3012, 3013, 3014, 3015, 3016, 3017, 3018, 3019, 3020 };
 
         [STAThread]
         private static int Main()
@@ -75,88 +76,119 @@ namespace CampBeeLauncher
 
                 try
                 {
-                    int healthState = CheckBackendHealth();
-                    if (healthState == 2)
+                    int activePort = DefaultPort;
+                    int defaultState = CheckBackendHealth(DefaultPort);
+
+                    if (defaultState == 1)
                     {
-                        MessageBox.Show(
-                            "Another application or an older backend (for example campee-backend / campee-service) is already running on port 3001.\n\n" +
-                            "Please stop that old process in Task Manager or Windows Services, then reopen CampBee RMS.",
-                            "CampBee RMS — Port 3001 In Use",
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Warning
-                        );
-                        return 1;
+                        activePort = DefaultPort;
                     }
-
-                    if (healthState == 0)
+                    else
                     {
-                        logWriter = new StreamWriter(logFile, true);
-                        logWriter.AutoFlush = true;
-                        logWriter.WriteLine("=== CampBee RMS backend starting " + DateTime.Now.ToString("o") + " ===");
-
-                        var psi = new ProcessStartInfo
+                        // Pick the first free port (prefer 3001, otherwise seamlessly fall back to 3011..3020)
+                        int chosenPort = -1;
+                        foreach (int port in CandidatePorts)
                         {
-                            FileName = nodeExe,
-                            Arguments = "\"dist\\server.js\"",
-                            WorkingDirectory = backendDir,
-                            UseShellExecute = false,
-                            CreateNoWindow = true,
-                            WindowStyle = ProcessWindowStyle.Hidden,
-                            RedirectStandardOutput = true,
-                            RedirectStandardError = true
-                        };
-
-                        backendProc = new Process { StartInfo = psi };
-                        backendProc.OutputDataReceived += (s, e) =>
-                        {
-                            if (e.Data != null && logWriter != null)
+                            int st = CheckBackendHealth(port);
+                            if (st == 1)
                             {
-                                lock (logWriter) { logWriter.WriteLine(e.Data); }
-                            }
-                        };
-                        backendProc.ErrorDataReceived += (s, e) =>
-                        {
-                            if (e.Data != null && logWriter != null)
-                            {
-                                lock (logWriter) { logWriter.WriteLine("[ERR] " + e.Data); }
-                            }
-                        };
-
-                        backendProc.Start();
-                        backendProc.BeginOutputReadLine();
-                        backendProc.BeginErrorReadLine();
-                        startedBackend = true;
-
-                        bool ready = false;
-                        for (int i = 0; i < 40; i++)
-                        {
-                            if (backendProc.HasExited)
-                            {
+                                activePort = port;
+                                chosenPort = 0; // already running CampBee RMS
                                 break;
                             }
-                            if (CheckBackendHealth() == 1)
+                            if (st == 0)
                             {
-                                ready = true;
+                                chosenPort = port;
                                 break;
                             }
-                            Thread.Sleep(500);
                         }
 
-                        if (!ready)
+                        if (chosenPort == -1)
                         {
                             MessageBox.Show(
-                                "CampBee RMS backend failed to start within 20 seconds.\nCheck log file:\n" + logFile,
+                                "Could not find an available local port (tried 3001 and 3011-3020).\n\n" +
+                                "Please close other local server apps and reopen CampBee RMS.",
                                 "CampBee RMS",
                                 MessageBoxButtons.OK,
                                 MessageBoxIcon.Error
                             );
                             return 1;
                         }
+
+                        if (chosenPort > 0)
+                        {
+                            activePort = chosenPort;
+                            logWriter = new StreamWriter(logFile, true);
+                            logWriter.AutoFlush = true;
+                            logWriter.WriteLine("=== CampBee RMS backend starting on port " + activePort + " at " + DateTime.Now.ToString("o") + " ===");
+
+                            var psi = new ProcessStartInfo
+                            {
+                                FileName = nodeExe,
+                                Arguments = "\"dist\\server.js\"",
+                                WorkingDirectory = backendDir,
+                                UseShellExecute = false,
+                                CreateNoWindow = true,
+                                WindowStyle = ProcessWindowStyle.Hidden,
+                                RedirectStandardOutput = true,
+                                RedirectStandardError = true
+                            };
+                            psi.EnvironmentVariables["PORT"] = activePort.ToString();
+
+                            backendProc = new Process { StartInfo = psi };
+                            backendProc.OutputDataReceived += (s, e) =>
+                            {
+                                if (e.Data != null && logWriter != null)
+                                {
+                                    lock (logWriter) { logWriter.WriteLine(e.Data); }
+                                }
+                            };
+                            backendProc.ErrorDataReceived += (s, e) =>
+                            {
+                                if (e.Data != null && logWriter != null)
+                                {
+                                    lock (logWriter) { logWriter.WriteLine("[ERR] " + e.Data); }
+                                }
+                            };
+
+                            backendProc.Start();
+                            backendProc.BeginOutputReadLine();
+                            backendProc.BeginErrorReadLine();
+                            startedBackend = true;
+
+                            bool ready = false;
+                            for (int i = 0; i < 40; i++)
+                            {
+                                if (backendProc.HasExited)
+                                {
+                                    break;
+                                }
+                                if (CheckBackendHealth(activePort) == 1)
+                                {
+                                    ready = true;
+                                    break;
+                                }
+                                Thread.Sleep(500);
+                            }
+
+                            if (!ready)
+                            {
+                                MessageBox.Show(
+                                    "CampBee RMS backend failed to start on port " + activePort + " within 20 seconds.\nCheck log file:\n" + logFile,
+                                    "CampBee RMS",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Error
+                                );
+                                return 1;
+                            }
+                        }
                     }
 
+                    string serverUrl = "http://127.0.0.1:" + activePort;
                     var appPsi = new ProcessStartInfo
                     {
                         FileName = appExe,
+                        Arguments = "--server-url=" + serverUrl,
                         WorkingDirectory = Path.GetDirectoryName(appExe),
                         UseShellExecute = false
                     };
@@ -206,14 +238,15 @@ namespace CampBeeLauncher
             return 0;
         }
 
-        // Returns: 1 = CampBee RMS healthy, 2 = foreign/older server responding on 3001, 0 = nothing listening
-        private static int CheckBackendHealth()
+        // Returns: 1 = CampBee RMS healthy, 2 = foreign/older server responding on port, 0 = nothing listening
+        private static int CheckBackendHealth(int port)
         {
             try
             {
-                var req = (HttpWebRequest)WebRequest.Create(HealthUrl);
-                req.Timeout = 1200;
-                req.ReadWriteTimeout = 1200;
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + port + "/health");
+                req.Proxy = null; // Never route loopback health checks through a system HTTP proxy
+                req.Timeout = 1000;
+                req.ReadWriteTimeout = 1000;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 {
                     if (resp.StatusCode != HttpStatusCode.OK)

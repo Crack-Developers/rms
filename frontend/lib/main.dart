@@ -4,9 +4,23 @@ import 'core/router/app_router.dart';
 import 'core/state/app_state.dart';
 import 'core/theme/app_theme.dart';
 
-void main() {
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const ProviderScope(child: CampbeeRmsApp()));
+  String? overrideUrl;
+  for (final arg in args) {
+    if (arg.startsWith('--server-url=')) {
+      final val = arg.substring('--server-url='.length).trim();
+      if (val.isNotEmpty) overrideUrl = val;
+    }
+  }
+  runApp(
+    ProviderScope(
+      overrides: [
+        if (overrideUrl != null) cliServerUrlProvider.overrideWithValue(overrideUrl),
+      ],
+      child: const CampbeeRmsApp(),
+    ),
+  );
 }
 
 class CampbeeRmsApp extends ConsumerStatefulWidget {

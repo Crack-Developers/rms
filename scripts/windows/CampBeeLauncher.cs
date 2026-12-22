@@ -75,7 +75,20 @@ namespace CampBeeLauncher
 
                 try
                 {
-                    if (!IsBackendHealthy())
+                    int healthState = CheckBackendHealth();
+                    if (healthState == 2)
+                    {
+                        MessageBox.Show(
+                            "Another application or an older backend (for example campee-backend / campee-service) is already running on port 3001.\n\n" +
+                            "Please stop that old process in Task Manager or Windows Services, then reopen CampBee RMS.",
+                            "CampBee RMS — Port 3001 In Use",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning
+                        );
+                        return 1;
+                    }
+
+                    if (healthState == 0)
                     {
                         logWriter = new StreamWriter(logFile, true);
                         logWriter.AutoFlush = true;
@@ -121,7 +134,7 @@ namespace CampBeeLauncher
                             {
                                 break;
                             }
-                            if (IsBackendHealthy())
+                            if (CheckBackendHealth() == 1)
                             {
                                 ready = true;
                                 break;
@@ -193,21 +206,47 @@ namespace CampBeeLauncher
             return 0;
         }
 
-        private static bool IsBackendHealthy()
+        // Returns: 1 = CampBee RMS healthy, 2 = foreign/older server responding on 3001, 0 = nothing listening
+        private static int CheckBackendHealth()
         {
             try
             {
                 var req = (HttpWebRequest)WebRequest.Create(HealthUrl);
-                req.Timeout = 1000;
-                req.ReadWriteTimeout = 1000;
+                req.Timeout = 1200;
+                req.ReadWriteTimeout = 1200;
                 using (var resp = (HttpWebResponse)req.GetResponse())
                 {
-                    return resp.StatusCode == HttpStatusCode.OK;
+                    if (resp.StatusCode != HttpStatusCode.OK)
+                    {
+                        return 2;
+                    }
+                    using (var stream = resp.GetResponseStream())
+                    {
+                        if (stream == null) return 2;
+                        using (var reader = new StreamReader(stream))
+                        {
+                            string body = reader.ReadToEnd();
+                            if (body.Contains("\"setupRequired\"") && body.Contains("\"dbIntegrity\""))
+                            {
+                                return 1;
+                            }
+                            return 2;
+                        }
+                    }
                 }
+            }
+            catch (WebException ex)
+            {
+                if (ex.Response != null)
+                {
+                    ex.Response.Close();
+                    return 2;
+                }
+                return 0;
             }
             catch
             {
-                return false;
+                return 0;
             }
         }
     }

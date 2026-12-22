@@ -114,6 +114,15 @@ class SessionController extends StateNotifier<SessionState> {
       _api.setBaseUrl(savedUrl);
 
       final health = await _api.get('/health');
+      if (!health.containsKey('setupRequired') || !health.containsKey('dbIntegrity')) {
+        state = state.copyWith(
+          loading: false,
+          serverUrl: savedUrl,
+          bootstrapError:
+              'Another app or older backend is running at $savedUrl. Stop any old campee-backend / campee-service process and relaunch CampBee RMS.',
+        );
+        return;
+      }
       final setupRequired = health['setupRequired'] == true;
       final lanHost = (health['lanHost'] as String?) ?? '127.0.0.1';
       final lanPort = (health['lanPort'] as int?) ?? 3001;

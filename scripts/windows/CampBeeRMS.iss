@@ -3,7 +3,7 @@
 ; into a single downloadable Windows installer: dist\CampBeeRMS-Setup-1.0.0.exe
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.0.1"
 #endif
 
 #ifndef StageDir

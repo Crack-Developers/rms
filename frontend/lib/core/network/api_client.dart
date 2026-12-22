@@ -55,11 +55,26 @@ class ApiClient {
 
   ApiException _mapError(DioException e) {
     final data = e.response?.data;
-    if (data is Map<String, dynamic>) {
+    if (data is Map) {
+      final rawError = data['error'];
+      final rawMessage = data['message'];
+      String code = 'API_ERROR';
+      String? nestedMsg;
+      if (rawError is String && rawError.isNotEmpty) {
+        code = rawError;
+      } else if (rawError is Map) {
+        final c = rawError['code'];
+        if (c is String && c.isNotEmpty) code = c;
+        final m = rawError['message'];
+        if (m is String && m.isNotEmpty) nestedMsg = m;
+      }
+      final message = (rawMessage is String && rawMessage.isNotEmpty)
+          ? rawMessage
+          : (nestedMsg ?? e.message ?? 'Request failed');
       return ApiException(
         statusCode: e.response?.statusCode,
-        code: (data['error'] as String?) ?? 'API_ERROR',
-        message: (data['message'] as String?) ?? e.message ?? 'Request failed',
+        code: code,
+        message: message,
         details: data['details'] ?? data['issues'],
       );
     }

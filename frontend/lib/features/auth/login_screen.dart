@@ -45,9 +45,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
           'password': _passCtrl.text,
         });
       }
+      final token = res['token'];
+      final user = res['user'];
+      if (token is! String || token.isEmpty || user is! Map) {
+        throw Exception('Unexpected response from backend server. Make sure CampBee RMS backend is running on port 3001.');
+      }
       await ref.read(sessionProvider.notifier).setAuthenticatedSession(
-            token: res['token'] as String,
-            user: res['user'] as Map<String, dynamic>,
+            token: token,
+            user: Map<String, dynamic>.from(user),
           );
       if (mounted) context.go('/pos');
     } catch (e) {
@@ -62,9 +67,14 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     try {
       final api = ref.read(apiClientProvider);
       final res = await api.post('/auth/desk', data: {});
+      final token = res['token'];
+      final user = res['user'];
+      if (token is! String || token.isEmpty || user is! Map) {
+        throw Exception('Unexpected response from backend server. Make sure CampBee RMS backend is running on port 3001.');
+      }
       await ref.read(sessionProvider.notifier).setAuthenticatedSession(
-            token: res['token'] as String,
-            user: res['user'] as Map<String, dynamic>,
+            token: token,
+            user: Map<String, dynamic>.from(user),
           );
       if (mounted) context.go('/pos');
     } catch (e) {

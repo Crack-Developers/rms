@@ -53,8 +53,8 @@ jobs:
       - name: Verify generated artifacts
         shell: pwsh
         run: |
-          $exe = "dist\CampBeeRMS-Setup-1.0.0.exe"
-          $zip = "dist\CampBeeRMS-1.0.0-win64.zip"
+          $exe = "dist\CampBeeRMS-Setup-1.0.1.exe"
+          $zip = "dist\CampBeeRMS-1.0.1-win64.zip"
           if (-not (Test-Path $exe)) { throw "Missing expected installer: $exe" }
           if (-not (Test-Path $zip)) { throw "Missing expected portable zip: $zip" }
           Get-Item $exe, $zip | Select-Object Name, Length, LastWriteTime
@@ -66,8 +66,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           path: |
-            dist/CampBeeRMS-Setup-1.0.0.exe
-            dist/CampBeeRMS-1.0.0-win64.zip
+            dist/CampBeeRMS-Setup-1.0.1.exe
+            dist/CampBeeRMS-1.0.1-win64.zip
 
       - name: Publish GitHub Release (on version tags)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -75,5 +75,5 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            dist/CampBeeRMS-Setup-1.0.0.exe
-            dist/CampBeeRMS-1.0.0-win64.zip
+            dist/CampBeeRMS-Setup-1.0.1.exe
+            dist/CampBeeRMS-1.0.1-win64.zip

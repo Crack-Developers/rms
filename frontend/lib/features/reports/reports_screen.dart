@@ -7,7 +7,6 @@ import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common_widgets.dart';
-import 'stock_management_section.dart';
 
 class ReportsScreen extends ConsumerStatefulWidget {
   const ReportsScreen({super.key});
@@ -358,8 +357,6 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               ),
             ),
           ),
-          SizedBox(height: 20),
-          StockManagementSection(),
         ],
       );
     }
@@ -437,8 +434,6 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             ),
           ),
         ),
-        const SizedBox(height: 20),
-        const StockManagementSection(),
       ],
     );
   }
@@ -476,8 +471,6 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                 ])).toList(),
           ),
         ),
-        const SizedBox(height: 20),
-        const StockManagementSection(),
       ],
     );
   }
@@ -532,8 +525,6 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
             }).toList(),
           ),
         ),
-        const SizedBox(height: 20),
-        const StockManagementSection(),
       ],
     );
   }

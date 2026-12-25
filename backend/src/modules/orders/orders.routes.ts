@@ -961,10 +961,81 @@ export function registerOrderRoutes(
 
       const bill = db
         .prepare("SELECT * FROM bills WHERE order_id = ? AND is_credit_note = 0 AND status != 'VOIDED' ORDER BY created_at DESC LIMIT 1")
-        .get(orderId) as { id: string; status: string; grand_total: number } | undefined;
+        .get(orderId) as { id: string; status: string; is_saved: number; grand_total: number } | undefined;
 
-      if (!bill || !['PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(bill.status)) {
-        throw new ConflictError('Cannot close an unpaid order. Complete payment settlement or cancel the order first.');
+      const isPaid = bill !== undefined && ['PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(bill.status);
+      const kotCount = (
+        db.prepare('SELECT COUNT(*) as cnt FROM kots WHERE order_id = ?').get(orderId) as { cnt: number }
+      ).cnt;
+      const activeFiredLineCount = (
+        db
+          .prepare(
+            `SELECT COUNT(*) as cnt
+             FROM order_lines
+             WHERE order_id = ?
+               AND deleted_at IS NULL
+               AND status != 'CANCELLED'
+               AND billable_quantity > 0
+               AND (kot_id IS NOT NULL OR status = 'FIRED')`
+          )
+          .get(orderId) as { cnt: number }
+      ).cnt;
+      const hasActiveKitchenItems = activeFiredLineCount > 0;
+
+      if (!isPaid) {
+        if (hasActiveKitchenItems) {
+          throw new ConflictError('Cannot close an unpaid order after items are sent to the kitchen. Complete payment settlement first.');
+        }
+        if (bill && bill.is_saved === 0) {
+          throw new ConflictError('Cannot close an order with an active unpaid bill. Void or settle the bill first.');
+        }
+        if (bill && bill.is_saved === 1) {
+          db.prepare('DELETE FROM bill_tax_lines WHERE bill_id = ?').run(bill.id);
+          db.prepare('DELETE FROM bills WHERE id = ?').run(bill.id);
+        }
+
+        const closeReason = kotCount > 0 ? 'Closed after all KOT items were cancelled' : 'Closed before sending to kitchen';
+        const auditAction = kotCount > 0 ? 'ORDER_CLOSED_ALL_KOT_CANCELLED' : 'ORDER_CLOSED_BEFORE_KOT';
+        db.prepare(
+          `UPDATE order_lines
+           SET cancelled_quantity = quantity, billable_quantity = 0, billable_total = 0, status = 'CANCELLED',
+               last_cancelled_reason = ?, last_cancelled_by = ?, last_cancelled_at = ?, updated_at = ?
+           WHERE order_id = ? AND deleted_at IS NULL AND status != 'CANCELLED'`
+        ).run(closeReason, request.actor!.userId, ts, ts, orderId);
+
+        db.prepare(
+          `UPDATE orders
+           SET status = 'CANCELLED', subtotal = 0, discount_amount = 0, tax_amount = 0, cgst_amount = 0, sgst_amount = 0, grand_total = 0,
+               closed_at = COALESCE(closed_at, ?), cancelled_reason = ?, cancelled_by = ?, updated_at = ?, sync_version = sync_version + 1
+           WHERE id = ?`
+        ).run(ts, closeReason, request.actor!.userId, ts, orderId);
+
+        if (order.table_id) {
+          const remaining = (
+            db
+              .prepare("SELECT COUNT(*) as cnt FROM orders WHERE table_id = ? AND deleted_at IS NULL AND status IN ('OPEN','FIRED','BILLED')")
+              .get(order.table_id) as { cnt: number }
+          ).cnt;
+          db.prepare(
+            `UPDATE tables SET live_order_count = ?, status = CASE WHEN ? = 0 THEN 'AVAILABLE' ELSE 'OCCUPIED' END, held_until = NULL, held_by = NULL, hold_reason = NULL, updated_at = ?, sync_version = sync_version + 1 WHERE id = ?`
+          ).run(remaining, remaining, ts, order.table_id);
+        }
+
+        recordAudit(db, {
+          branchId,
+          userId: request.actor!.userId,
+          action: auditAction,
+          entityType: 'orders',
+          entityId: orderId,
+          reason: closeReason,
+          ipAddress: request.ip,
+        });
+
+        return {
+          ...loadOrderDetail(orderId, branchId),
+          stockWarnings: [],
+          stockDeductionCount: 0,
+        };
       }
 
       db.prepare(

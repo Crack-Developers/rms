@@ -38,8 +38,6 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
   final _phoneCtrl = TextEditingController();
   final _opensAtCtrl = TextEditingController(text: '11:30');
   final _closesAtCtrl = TextEditingController(text: '23:30');
-  final _deskUsernameCtrl = TextEditingController(text: 'desk');
-  final _deskPasswordCtrl = TextEditingController(text: 'desk1234');
 
   bool _floorMode = true;
   int _floorNumber = 1;
@@ -57,8 +55,6 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
     _phoneCtrl.dispose();
     _opensAtCtrl.dispose();
     _closesAtCtrl.dispose();
-    _deskUsernameCtrl.dispose();
-    _deskPasswordCtrl.dispose();
     for (final s in _sections) {
       s.dispose();
     }
@@ -90,9 +86,6 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
         'floorCode': _floorMode ? 'F$_floorNumber' : null,
         'opensAt': _opensAtCtrl.text.trim(),
         'closesAt': _closesAtCtrl.text.trim(),
-        'receptionistUsername': _deskUsernameCtrl.text.trim(),
-        'receptionistFullName': 'Front desk',
-        'receptionistPassword': _deskPasswordCtrl.text,
         'sections': _sections
             .map((s) => {
                   'name': s.nameCtrl.text.trim(),
@@ -615,7 +608,7 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
                   ),
                   const SizedBox(width: 6),
                   const Text(
-                    'Trading hours & desk credentials (optional)',
+                    'Trading hours (optional)',
                     style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: AppColors.goldHover),
                   ),
                 ],
@@ -641,29 +634,6 @@ class _SetupScreenState extends ConsumerState<SetupScreen> {
                     style: const TextStyle(fontSize: 15),
                     decoration: _styledInputDecoration(icon: Icons.nights_stay_outlined, hint: 'Closes (23:30)'),
                     validator: (v) => RegExp(r'^([01]\d|2[0-3]):[0-5]\d$').hasMatch(v?.trim() ?? '') ? null : 'HH:MM',
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: TextFormField(
-                    controller: _deskUsernameCtrl,
-                    style: const TextStyle(fontSize: 15),
-                    decoration: _styledInputDecoration(icon: Icons.person_outline, hint: 'Desk username'),
-                    validator: (v) => (v == null || v.trim().length < 2) ? 'Min 2 chars' : null,
-                  ),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: TextFormField(
-                    controller: _deskPasswordCtrl,
-                    obscureText: true,
-                    style: const TextStyle(fontSize: 15),
-                    decoration: _styledInputDecoration(icon: Icons.lock_outline, hint: 'Desk password'),
-                    validator: (v) => (v == null || v.length < 4) ? 'Min 4 chars' : null,
                   ),
                 ),
               ],

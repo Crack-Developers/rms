@@ -36,6 +36,20 @@ export async function buildApp(configOverrides: Partial<Record<string, string>> 
 
   await app.register(cors, { origin: true, credentials: true });
 
+  // Allow empty JSON bodies (e.g. DELETE requests sent with Content-Type: application/json)
+  app.removeContentTypeParser('application/json');
+  app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+    const text = typeof body === 'string' ? body.trim() : '';
+    if (!text) return done(null, undefined);
+    try {
+      done(null, JSON.parse(text));
+    } catch (err) {
+      const parseErr = err as Error & { statusCode?: number };
+      parseErr.statusCode = 400;
+      done(parseErr, undefined);
+    }
+  });
+
   app.setErrorHandler((error, _request, reply) => {
     if (error instanceof AppError) {
       return reply.status(error.statusCode).send({

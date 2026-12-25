@@ -5,11 +5,68 @@ import { z } from 'zod';
 import type { AppConfig } from '../../config/env.js';
 import type { SqliteDb } from '../../db/connection.js';
 import { withTransaction } from '../../db/connection.js';
-import { ConflictError, NotFoundError } from '../../common/errors.js';
+import { ConflictError, NotFoundError, BadRequestError } from '../../common/errors.js';
 import { enqueueSync, recordAudit } from '../../common/audit.js';
-import { nowIso } from '../../common/time.js';
+import { addDaysToYmd, computeBusinessDate, nowIso } from '../../common/time.js';
 import { createAuthMiddleware, resolveBranchId } from '../../middleware/auth.js';
 import type { RealtimeHub } from '../../realtime/socket.js';
+
+type WaiterPeriodPreset = 'today' | 'yesterday' | 'all' | 'custom';
+
+interface ResolvedPeriod {
+  preset: WaiterPeriodPreset;
+  fromDate: string | null;
+  toDate: string | null;
+}
+
+function resolveStatsPeriod(
+  db: SqliteDb,
+  branchId: string,
+  query: { preset?: WaiterPeriodPreset; fromDate?: string; toDate?: string }
+): ResolvedPeriod {
+  const preset: WaiterPeriodPreset = query.preset ?? (query.fromDate && query.toDate ? 'custom' : 'today');
+  if (preset === 'all') {
+    return { preset: 'all', fromDate: null, toDate: null };
+  }
+
+  const settings = db
+    .prepare('SELECT business_day_start FROM branch_settings WHERE branch_id = ?')
+    .get(branchId) as { business_day_start: string } | undefined;
+  const today = computeBusinessDate(new Date(), settings?.business_day_start ?? '03:00');
+
+  if (preset === 'yesterday') {
+    const y = addDaysToYmd(today, -1);
+    return { preset: 'yesterday', fromDate: y, toDate: y };
+  }
+  if (preset === 'custom' && query.fromDate && query.toDate) {
+    if (query.fromDate > query.toDate) {
+      throw new BadRequestError('fromDate must be on or before toDate');
+    }
+    return { preset: 'custom', fromDate: query.fromDate, toDate: query.toDate };
+  }
+  return { preset: 'today', fromDate: today, toDate: today };
+}
+
+function emptyWaiterStats() {
+  return {
+    order_count: 0,
+    live_order_count: 0,
+    settled_order_count: 0,
+    cancelled_order_count: 0,
+    dish_count: 0,
+    unique_dish_count: 0,
+    total_amount: 0,
+    settled_amount: 0,
+    average_order_value: 0,
+    top_dishes: [] as Array<{
+      dish_id: string;
+      dish_name: string;
+      portion_name: string;
+      qty_sold: number;
+      amount: number;
+    }>,
+  };
+}
 
 export function registerWaiterRoutes(
   app: FastifyInstance,
@@ -21,8 +78,19 @@ export function registerWaiterRoutes(
 
   app.get('/waiters', { preHandler: [requireAuth, requireRole('ADMIN', 'RECEPTIONIST')] }, async (request) => {
     const branchId = resolveBranchId(db, request.actor);
-    const { search } = z.object({ search: z.string().optional() }).parse(request.query);
-    const like = search?.trim() ? `%${search.trim()}%` : null;
+    const query = z
+      .object({
+        search: z.string().optional(),
+        preset: z.enum(['today', 'yesterday', 'all', 'custom']).optional(),
+        fromDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        toDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .parse(request.query);
+    const like = query.search?.trim() ? `%${query.search.trim()}%` : null;
+    const period = resolveStatsPeriod(db, branchId, query);
+    const dateFilter = period.fromDate !== null && period.toDate !== null;
+    const dateSql = dateFilter ? 'AND o.business_date BETWEEN ? AND ?' : '';
+    const dateArgs = dateFilter ? [period.fromDate!, period.toDate!] : [];
 
     const waiters = db
       .prepare(
@@ -51,11 +119,282 @@ export function registerWaiterRoutes(
       byUser.set(uid, list);
     }
 
+    // Per-waiter order counts & amounts
+    const orderStatsRows = db
+      .prepare(
+        `SELECT o.waiter_id,
+                SUM(CASE WHEN o.status != 'CANCELLED' THEN 1 ELSE 0 END) as order_count,
+                SUM(CASE WHEN o.status IN ('OPEN','FIRED','BILLED') THEN 1 ELSE 0 END) as live_order_count,
+                SUM(CASE WHEN o.status = 'SETTLED' THEN 1 ELSE 0 END) as settled_order_count,
+                SUM(CASE WHEN o.status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled_order_count,
+                COALESCE(SUM(CASE WHEN o.status != 'CANCELLED' THEN o.grand_total ELSE 0 END), 0) as total_amount,
+                COALESCE(SUM(CASE WHEN o.status = 'SETTLED' THEN o.grand_total ELSE 0 END), 0) as settled_amount
+         FROM orders o
+         WHERE o.branch_id = ? AND o.deleted_at IS NULL AND o.waiter_id IS NOT NULL ${dateSql}
+         GROUP BY o.waiter_id`
+      )
+      .all(branchId, ...dateArgs) as Array<{
+      waiter_id: string;
+      order_count: number;
+      live_order_count: number;
+      settled_order_count: number;
+      cancelled_order_count: number;
+      total_amount: number;
+      settled_amount: number;
+    }>;
+
+    const orderStatsByWaiter = new Map(orderStatsRows.map((r) => [r.waiter_id, r]));
+
+    // Per-waiter dish quantities & unique dishes
+    const dishTotalsRows = db
+      .prepare(
+        `SELECT o.waiter_id,
+                COALESCE(SUM(ol.billable_quantity), 0) as dish_count,
+                COUNT(DISTINCT ol.dish_id) as unique_dish_count
+         FROM order_lines ol
+         JOIN orders o ON o.id = ol.order_id
+         WHERE o.branch_id = ? AND o.deleted_at IS NULL AND o.waiter_id IS NOT NULL
+           AND o.status != 'CANCELLED'
+           AND ol.deleted_at IS NULL AND ol.billable_quantity > 0 ${dateSql}
+         GROUP BY o.waiter_id`
+      )
+      .all(branchId, ...dateArgs) as Array<{
+      waiter_id: string;
+      dish_count: number;
+      unique_dish_count: number;
+    }>;
+
+    const dishTotalsByWaiter = new Map(dishTotalsRows.map((r) => [r.waiter_id, r]));
+
+    // Top dishes per waiter (top 3 for card preview)
+    const waiterDishRows = db
+      .prepare(
+        `SELECT o.waiter_id,
+                ol.dish_id,
+                ol.dish_name,
+                ol.portion_name,
+                COALESCE(SUM(ol.billable_quantity), 0) as qty_sold,
+                COALESCE(SUM(ol.billable_total), 0) as amount
+         FROM order_lines ol
+         JOIN orders o ON o.id = ol.order_id
+         WHERE o.branch_id = ? AND o.deleted_at IS NULL AND o.waiter_id IS NOT NULL
+           AND o.status != 'CANCELLED'
+           AND ol.deleted_at IS NULL AND ol.billable_quantity > 0 ${dateSql}
+         GROUP BY o.waiter_id, ol.dish_id, ol.dish_name, ol.portion_name
+         ORDER BY qty_sold DESC, amount DESC`
+      )
+      .all(branchId, ...dateArgs) as Array<{
+      waiter_id: string;
+      dish_id: string;
+      dish_name: string;
+      portion_name: string;
+      qty_sold: number;
+      amount: number;
+    }>;
+
+    const topDishesByWaiter = new Map<
+      string,
+      Array<{ dish_id: string; dish_name: string; portion_name: string; qty_sold: number; amount: number }>
+    >();
+    for (const row of waiterDishRows) {
+      const list = topDishesByWaiter.get(row.waiter_id) ?? [];
+      if (list.length < 3) {
+        list.push({
+          dish_id: row.dish_id,
+          dish_name: row.dish_name,
+          portion_name: row.portion_name,
+          qty_sold: row.qty_sold,
+          amount: row.amount,
+        });
+        topDishesByWaiter.set(row.waiter_id, list);
+      }
+    }
+
+    let totalOrders = 0;
+    let totalDishes = 0;
+    let totalAmount = 0;
+    let totalSettledAmount = 0;
+
+    const enrichedWaiters = waiters.map((w) => {
+      const uid = w.id as string;
+      const devs = byUser.get(uid) ?? [];
+      const os = orderStatsByWaiter.get(uid);
+      const dt = dishTotalsByWaiter.get(uid);
+      const orderCount = os?.order_count ?? 0;
+      const liveOrderCount = os?.live_order_count ?? 0;
+      const settledOrderCount = os?.settled_order_count ?? 0;
+      const cancelledOrderCount = os?.cancelled_order_count ?? 0;
+      const waiterTotalAmount = os?.total_amount ?? 0;
+      const waiterSettledAmount = os?.settled_amount ?? 0;
+      const dishCount = dt?.dish_count ?? 0;
+      const uniqueDishCount = dt?.unique_dish_count ?? 0;
+
+      totalOrders += orderCount;
+      totalDishes += dishCount;
+      totalAmount += waiterTotalAmount;
+      totalSettledAmount += waiterSettledAmount;
+
+      return {
+        ...w,
+        devices: devs,
+        device_count: devs.length,
+        order_count: orderCount,
+        live_order_count: liveOrderCount,
+        settled_order_count: settledOrderCount,
+        cancelled_order_count: cancelledOrderCount,
+        dish_count: dishCount,
+        unique_dish_count: uniqueDishCount,
+        total_amount: waiterTotalAmount,
+        settled_amount: waiterSettledAmount,
+        average_order_value: orderCount > 0 ? Math.round(waiterTotalAmount / orderCount) : 0,
+        top_dishes: topDishesByWaiter.get(uid) ?? [],
+      };
+    });
+
     return {
-      waiters: waiters.map((w) => {
-        const devs = byUser.get(w.id as string) ?? [];
-        return { ...w, devices: devs, device_count: devs.length };
-      }),
+      period,
+      totals: {
+        order_count: totalOrders,
+        dish_count: totalDishes,
+        total_amount: totalAmount,
+        settled_amount: totalSettledAmount,
+      },
+      waiters: enrichedWaiters,
+    };
+  });
+
+  app.get('/waiters/:id/summary', { preHandler: [requireAuth, requireRole('ADMIN', 'RECEPTIONIST')] }, async (request) => {
+    const branchId = resolveBranchId(db, request.actor);
+    const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
+    const query = z
+      .object({
+        preset: z.enum(['today', 'yesterday', 'all', 'custom']).optional(),
+        fromDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+        toDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+      })
+      .parse(request.query);
+
+    const waiter = db
+      .prepare(
+        `SELECT id, branch_id, username, full_name, employee_code, is_active, last_login_at, created_at, updated_at
+         FROM users
+         WHERE id = ? AND branch_id = ? AND role = 'WAITER' AND deleted_at IS NULL`
+      )
+      .get(id, branchId) as Record<string, unknown> | undefined;
+    if (!waiter) throw new NotFoundError('Waiter not found');
+
+    const period = resolveStatsPeriod(db, branchId, query);
+    const dateFilter = period.fromDate !== null && period.toDate !== null;
+    const dateSql = dateFilter ? 'AND o.business_date BETWEEN ? AND ?' : '';
+    const dateArgs = dateFilter ? [period.fromDate!, period.toDate!] : [];
+
+    const statsRow = db
+      .prepare(
+        `SELECT SUM(CASE WHEN o.status != 'CANCELLED' THEN 1 ELSE 0 END) as order_count,
+                SUM(CASE WHEN o.status IN ('OPEN','FIRED','BILLED') THEN 1 ELSE 0 END) as live_order_count,
+                SUM(CASE WHEN o.status = 'SETTLED' THEN 1 ELSE 0 END) as settled_order_count,
+                SUM(CASE WHEN o.status = 'CANCELLED' THEN 1 ELSE 0 END) as cancelled_order_count,
+                COALESCE(SUM(CASE WHEN o.status != 'CANCELLED' THEN o.grand_total ELSE 0 END), 0) as total_amount,
+                COALESCE(SUM(CASE WHEN o.status = 'SETTLED' THEN o.grand_total ELSE 0 END), 0) as settled_amount
+         FROM orders o
+         WHERE o.branch_id = ? AND o.waiter_id = ? AND o.deleted_at IS NULL ${dateSql}`
+      )
+      .get(branchId, id, ...dateArgs) as {
+      order_count: number | null;
+      live_order_count: number | null;
+      settled_order_count: number | null;
+      cancelled_order_count: number | null;
+      total_amount: number;
+      settled_amount: number;
+    };
+
+    const dishes = db
+      .prepare(
+        `SELECT ol.dish_id,
+                ol.dish_name,
+                ol.portion_name,
+                COALESCE(SUM(ol.billable_quantity), 0) as qty_sold,
+                COUNT(DISTINCT ol.order_id) as order_count,
+                COALESCE(SUM(ol.billable_total), 0) as amount
+         FROM order_lines ol
+         JOIN orders o ON o.id = ol.order_id
+         WHERE o.branch_id = ? AND o.waiter_id = ? AND o.deleted_at IS NULL
+           AND o.status != 'CANCELLED'
+           AND ol.deleted_at IS NULL AND ol.billable_quantity > 0 ${dateSql}
+         GROUP BY ol.dish_id, ol.dish_name, ol.portion_name
+         ORDER BY qty_sold DESC, amount DESC`
+      )
+      .all(branchId, id, ...dateArgs) as Array<{
+      dish_id: string;
+      dish_name: string;
+      portion_name: string;
+      qty_sold: number;
+      order_count: number;
+      amount: number;
+    }>;
+
+    const dishCount = dishes.reduce((sum, d) => sum + d.qty_sold, 0);
+    const uniqueDishCount = new Set(dishes.map((d) => d.dish_id)).size;
+    const orderCount = statsRow.order_count ?? 0;
+    const totalAmount = statsRow.total_amount ?? 0;
+
+    const orders = db
+      .prepare(
+        `SELECT o.id, o.order_number, o.service_type, o.status, o.party_label, o.guest_count,
+                o.subtotal, o.discount_amount, o.tax_amount, o.grand_total,
+                o.business_date, o.opened_at, o.billed_at, o.settled_at,
+                t.table_number,
+                b.bill_number, b.status as bill_status,
+                (SELECT COALESCE(SUM(ol.billable_quantity), 0)
+                 FROM order_lines ol
+                 WHERE ol.order_id = o.id AND ol.deleted_at IS NULL AND ol.billable_quantity > 0) as dish_count
+         FROM orders o
+         LEFT JOIN tables t ON t.id = o.table_id
+         LEFT JOIN bills b ON b.order_id = o.id AND b.is_credit_note = 0 AND b.status != 'VOIDED'
+         WHERE o.branch_id = ? AND o.waiter_id = ? AND o.deleted_at IS NULL ${dateSql}
+         ORDER BY o.opened_at DESC`
+      )
+      .all(branchId, id, ...dateArgs) as Array<Record<string, unknown>>;
+
+    const orderIds = orders.map((o) => o.id as string);
+    const linesByOrder = new Map<string, Array<Record<string, unknown>>>();
+    if (orderIds.length > 0) {
+      const placeholders = orderIds.map(() => '?').join(',');
+      const lines = db
+        .prepare(
+          `SELECT order_id, dish_id, dish_name, portion_name, unit_price, quantity, billable_quantity, billable_total, status
+           FROM order_lines
+           WHERE order_id IN (${placeholders}) AND deleted_at IS NULL AND billable_quantity > 0
+           ORDER BY created_at ASC`
+        )
+        .all(...orderIds) as Array<Record<string, unknown>>;
+      for (const l of lines) {
+        const oid = l.order_id as string;
+        const list = linesByOrder.get(oid) ?? [];
+        list.push(l);
+        linesByOrder.set(oid, list);
+      }
+    }
+
+    return {
+      waiter,
+      period,
+      stats: {
+        order_count: orderCount,
+        live_order_count: statsRow.live_order_count ?? 0,
+        settled_order_count: statsRow.settled_order_count ?? 0,
+        cancelled_order_count: statsRow.cancelled_order_count ?? 0,
+        dish_count: dishCount,
+        unique_dish_count: uniqueDishCount,
+        total_amount: totalAmount,
+        settled_amount: statsRow.settled_amount ?? 0,
+        average_order_value: orderCount > 0 ? Math.round(totalAmount / orderCount) : 0,
+      },
+      dishes,
+      orders: orders.map((o) => ({
+        ...o,
+        lines: linesByOrder.get(o.id as string) ?? [],
+      })),
     };
   });
 
@@ -114,7 +453,9 @@ export function registerWaiterRoutes(
     });
 
     realtime.emitBranch(branchId, 'staff:changed', { type: 'WAITER_CREATED', waiterId: id });
-    return reply.status(201).send({ waiter: { ...(waiter as object), devices: [], device_count: 0 } });
+    return reply.status(201).send({
+      waiter: { ...(waiter as object), devices: [], device_count: 0, ...emptyWaiterStats() },
+    });
   });
 
   app.patch('/waiters/:id', { preHandler: [requireAuth, requireRole('ADMIN', 'RECEPTIONIST')] }, async (request) => {

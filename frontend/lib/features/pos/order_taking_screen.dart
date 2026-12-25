@@ -281,18 +281,26 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
     if (billable <= 0) return;
     int cancelQty = 1;
     final reasonCtrl = TextEditingController();
+    String? reasonError;
+    const quickReasons = [
+      'Customer changed mind',
+      'Wrong item ordered',
+      'Quality issue',
+      'Preparation delay',
+    ];
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
           title: Text('Cancel ${line['dish_name']}'),
           content: SizedBox(
-            width: 380,
+            width: 400,
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'This item was already sent to the kitchen. Cancelling will record an amendment/waste event.',
+                  'This item was already sent to KOT. Cancelling requires a reason and will add the food to Waste.',
                   style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
                 ),
                 const SizedBox(height: 12),
@@ -311,10 +319,35 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: quickReasons.map((r) {
+                    final selected = reasonCtrl.text.trim() == r;
+                    return ActionChip(
+                      label: Text(r, style: const TextStyle(fontSize: 11.5)),
+                      backgroundColor: selected ? AppColors.goldSoft : null,
+                      onPressed: () {
+                        setS(() {
+                          reasonCtrl.text = r;
+                          reasonError = null;
+                        });
+                      },
+                    );
+                  }).toList(),
+                ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: reasonCtrl,
-                  decoration: const InputDecoration(labelText: 'Cancellation reason *'),
+                  autofocus: true,
+                  decoration: InputDecoration(
+                    labelText: 'Cancellation reason *',
+                    errorText: reasonError,
+                  ),
+                  onChanged: (_) {
+                    if (reasonError != null) setS(() => reasonError = null);
+                  },
                 ),
               ],
             ),
@@ -323,18 +356,20 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Back')),
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger),
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Confirm Cancel'),
+              onPressed: () {
+                if (reasonCtrl.text.trim().length < 2) {
+                  setS(() => reasonError = 'Please enter a reason (min 2 characters)');
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('Cancel & Add to Waste'),
             ),
           ],
         ),
       ),
     );
     if (ok == true) {
-      if (reasonCtrl.text.trim().length < 2) {
-        if (mounted) showAppToast(context, 'Cancellation reason is required', isError: true);
-        return;
-      }
       try {
         final res = await ref.read(apiClientProvider).post('/order-lines/${line['id']}/cancel', data: {
           'quantity': cancelQty,
@@ -342,7 +377,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
         });
         if (mounted) {
           setState(() => _detail = res);
-          showAppToast(context, 'Cancelled $cancelQty item(s) and logged waste');
+          showAppToast(context, 'Cancelled $cancelQty × ${line['dish_name']} and added to waste');
         }
       } catch (e) {
         if (mounted) showAppToast(context, e.toString(), isError: true);
@@ -648,8 +683,19 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
     final kots = (_detail!['kots'] as List<dynamic>?) ?? [];
     final bill = _detail!['bill'] as Map<String, dynamic>?;
     final pendingLines = lines.where((l) => l['status'] == 'PENDING').toList();
+    final hasCartItems = lines.any((l) => (l['billable_quantity'] as int? ?? 0) > 0 && l['status'] != 'CANCELLED');
+    final hasActiveKitchenItems = lines.any(
+      (l) =>
+          (l['billable_quantity'] as int? ?? 0) > 0 &&
+          l['status'] != 'CANCELLED' &&
+          (l['status'] == 'FIRED' || l['kot_id'] != null),
+    );
     final isOnHold = order['table_status'] == 'ON_HOLD';
     final isSettled = order['status'] == 'SETTLED' || bill?['status'] == 'PAID';
+    final isCancelled = order['status'] == 'CANCELLED';
+    final hasFinalUnpaidBill = bill != null && (bill['is_saved'] == 0 || bill['is_saved'] == false) && !isSettled;
+    final canCloseOrder = !hasActiveKitchenItems && !isSettled && !isCancelled && !hasFinalUnpaidBill;
+    final showHoldButton = order['table_id'] != null && !isSettled && (isOnHold || !hasCartItems);
 
     final filteredDishes = _dishes.where((d) {
       if (_selectedCategoryId != null && d['category_id'] != _selectedCategoryId) return false;
@@ -1152,6 +1198,11 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                                       'Note: ${line['note']}',
                                                       style: const TextStyle(fontSize: 11.5, color: AppColors.occupiedFg),
                                                     ),
+                                                  if (((line['cancelled_quantity'] as int?) ?? 0) > 0)
+                                                    Text(
+                                                      'Cancelled: ${line['cancelled_quantity']}${(line['last_cancelled_reason'] as String?)?.isNotEmpty == true ? ' · ${line['last_cancelled_reason']}' : ''}${line['kot_id'] != null ? ' · Added to waste' : ''}',
+                                                      style: const TextStyle(fontSize: 11, color: AppColors.danger, fontWeight: FontWeight.w500),
+                                                    ),
                                                 ],
                                               ),
                                             ),
@@ -1202,7 +1253,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                                     : () => _updateLineQty(line, -(line['quantity'] as int)),
                                                 icon: const Icon(Icons.delete_outline, size: 17, color: AppColors.danger),
                                               ),
-                                            ] else if (!isCancelled && !isSettled) ...[
+                                            ] else if (!isCancelled && !isSettled && order['status'] != 'BILLED') ...[
                                               Text(
                                                 'Qty: ${line['billable_quantity']}',
                                                 style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
@@ -1217,6 +1268,11 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                                 onPressed: () => _cancelFiredLine(line),
                                                 icon: const Icon(Icons.cancel_outlined, size: 15),
                                                 label: const Text('Cancel', style: TextStyle(fontSize: 12)),
+                                              ),
+                                            ] else if (!isCancelled) ...[
+                                              Text(
+                                                'Qty: ${line['billable_quantity']}',
+                                                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
                                               ),
                                             ],
                                           ],
@@ -1275,7 +1331,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                 label: Text('Send Items to KOT (${pendingLines.length})'),
                               ),
                             ),
-                            if (order['table_id'] != null && !isSettled) ...[
+                            if (showHoldButton) ...[
                               const SizedBox(height: 10),
                               SizedBox(
                                 width: double.infinity,
@@ -1314,17 +1370,19 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                     label: Text(bill != null ? 'Bill & Pay' : 'Generate Bill'),
                                   ),
                                 ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: OutlinedButton.icon(
-                                    style: OutlinedButton.styleFrom(
-                                      foregroundColor: AppColors.textPrimary,
+                                if (canCloseOrder) ...[
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: OutlinedButton.icon(
+                                      style: OutlinedButton.styleFrom(
+                                        foregroundColor: AppColors.textPrimary,
+                                      ),
+                                      onPressed: () => _closeOrder(order),
+                                      icon: const Icon(Icons.check_circle_outline, size: 17),
+                                      label: const Text('Close Order'),
                                     ),
-                                    onPressed: () => _closeOrder(order),
-                                    icon: const Icon(Icons.check_circle_outline, size: 17),
-                                    label: const Text('Close Order'),
                                   ),
-                                ),
+                                ],
                               ],
                             ),
                           ],

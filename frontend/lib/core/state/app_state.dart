@@ -34,7 +34,7 @@ class SessionState {
 
   bool get isAuthenticated => token != null && user != null;
   String get role => (user?['role'] as String?) ?? '';
-  String get fullName => (user?['full_name'] as String?) ?? '';
+  String get fullName => (user?['full_name'] as String?) ?? (user?['fullName'] as String?) ?? 'Front desk';
   String get branchName => (branch?['name'] as String?) ?? 'CampBee RMS';
   String get branchCode => (branch?['code'] as String?) ?? '';
   String get branchSubtitle =>
@@ -176,6 +176,18 @@ class SessionController extends StateNotifier<SessionState> {
         }
       }
 
+      // Automatically unlock the local desk session without a login screen.
+      final desk = await _api.post('/auth/desk', data: {});
+      final deskToken = desk['token'];
+      final deskUser = desk['user'];
+      if (deskToken is! String || deskToken.isEmpty || deskUser is! Map) {
+        throw Exception('Unexpected response while starting local desk session.');
+      }
+      await prefs.setString(_kTokenKey, deskToken);
+      _api.setToken(deskToken);
+      final me = await _api.get('/auth/me');
+      final sync = await _api.get('/sync/status');
+      _socket.connect(savedUrl, token: deskToken);
       state = state.copyWith(
         loading: false,
         serverUrl: savedUrl,
@@ -183,7 +195,10 @@ class SessionController extends StateNotifier<SessionState> {
         lanHost: lanHost,
         lanPort: lanPort,
         appVersion: version,
-        clearAuth: true,
+        pendingSyncCount: (sync['pendingCount'] as int?) ?? 0,
+        token: deskToken,
+        user: Map<String, dynamic>.from(deskUser),
+        branch: me['branch'] as Map<String, dynamic>?,
       );
     } catch (e) {
       state = state.copyWith(
@@ -237,16 +252,5 @@ class SessionController extends StateNotifier<SessionState> {
         pendingSyncCount: (sync['pendingCount'] as int?) ?? 0,
       );
     } catch (_) {}
-  }
-
-  Future<void> logout() async {
-    try {
-      await _api.post('/auth/logout');
-    } catch (_) {}
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kTokenKey);
-    _api.setToken(null);
-    _socket.disconnect();
-    state = state.copyWith(clearAuth: true);
   }
 }

@@ -505,7 +505,41 @@ describe('CampBee RMS End-to-End API & DB Workflows', () => {
     expect(orderCheck.json().lines).toHaveLength(1);
     expect(orderCheck.json().order.customer_name).toBe('Zaid');
 
-    // Cannot close unpaid order
+    // Can close unpaid order BEFORE any item is sent to the kitchen (releases table)
+    const availTablesRes = await server.app.inject({ method: 'GET', url: '/tables', headers: deskAuth });
+    const availTable = availTablesRes.json().tables.find((t: { status: string }) => t.status === 'AVAILABLE');
+    const preKotOrder = await server.app.inject({
+      method: 'POST',
+      url: '/orders',
+      headers: deskAuth,
+      payload: {
+        tableId: availTable.id,
+        guestCount: 2,
+        lines: [{ dishId, dishPortionId: portionId, quantity: 1 }],
+      },
+    });
+    expect(preKotOrder.statusCode).toBe(201);
+    const closeBeforeKot = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${preKotOrder.json().order.id}/close`,
+      headers: deskAuth,
+      payload: {},
+    });
+    expect(closeBeforeKot.statusCode).toBe(200);
+    expect(closeBeforeKot.json().order.status).toBe('CANCELLED');
+    const tblCheck = await server.app.inject({ method: 'GET', url: '/tables', headers: deskAuth });
+    const releasedTbl = tblCheck.json().tables.find((t: { id: string }) => t.id === availTable.id);
+    expect(releasedTbl.status).toBe('AVAILABLE');
+
+    // Fire heldOrderId to kitchen -> now cannot close while unpaid
+    const fireHeld = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${heldOrderId}/fire`,
+      headers: deskAuth,
+      payload: {},
+    });
+    expect(fireHeld.statusCode).toBe(201);
+
     const closeUnpaid = await server.app.inject({
       method: 'POST',
       url: `/orders/${heldOrderId}/close`,
@@ -513,6 +547,59 @@ describe('CampBee RMS End-to-End API & DB Workflows', () => {
       payload: {},
     });
     expect(closeUnpaid.statusCode).toBe(409);
+
+    // If all fired KOT items are cancelled (logged to waste), closing the order succeeds and releases the table
+    const kotCancelAvail = (await server.app.inject({ method: 'GET', url: '/tables', headers: deskAuth }))
+      .json()
+      .tables.find((t: { status: string }) => t.status === 'AVAILABLE');
+    const kotCancelOrd = await server.app.inject({
+      method: 'POST',
+      url: '/orders',
+      headers: deskAuth,
+      payload: {
+        tableId: kotCancelAvail.id,
+        guestCount: 2,
+        lines: [{ dishId, dishPortionId: portionId, quantity: 1 }],
+      },
+    });
+    expect(kotCancelOrd.statusCode).toBe(201);
+    const kcOrderId = kotCancelOrd.json().order.id;
+    const kcLineId = kotCancelOrd.json().lines[0].id;
+    expect(
+      (await server.app.inject({ method: 'POST', url: `/orders/${kcOrderId}/fire`, headers: deskAuth, payload: {} })).statusCode
+    ).toBe(201);
+    expect(
+      (
+        await server.app.inject({
+          method: 'POST',
+          url: `/orders/${kcOrderId}/close`,
+          headers: deskAuth,
+          payload: {},
+        })
+      ).statusCode
+    ).toBe(409);
+    expect(
+      (
+        await server.app.inject({
+          method: 'POST',
+          url: `/order-lines/${kcLineId}/cancel`,
+          headers: deskAuth,
+          payload: { quantity: 1, reason: 'Guest left' },
+        })
+      ).statusCode
+    ).toBe(200);
+    const closeAfterAllCancelled = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${kcOrderId}/close`,
+      headers: deskAuth,
+      payload: {},
+    });
+    expect(closeAfterAllCancelled.statusCode).toBe(200);
+    expect(closeAfterAllCancelled.json().order.status).toBe('CANCELLED');
+    const releasedAfterCancel = (await server.app.inject({ method: 'GET', url: '/tables', headers: deskAuth }))
+      .json()
+      .tables.find((t: { id: string }) => t.id === kotCancelAvail.id);
+    expect(releasedAfterCancel.status).toBe('AVAILABLE');
 
     // Bill, settle, then close cleanly
     const bRes = await server.app.inject({

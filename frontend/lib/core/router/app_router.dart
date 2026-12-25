@@ -1,8 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import '../../features/auth/login_screen.dart';
-import '../../features/kds/kds_screen.dart';
 import '../../features/menu/menu_screen.dart';
 import '../../features/pos/order_taking_screen.dart';
 import '../../features/pos/pos_screen.dart';
@@ -10,6 +8,7 @@ import '../../features/printers/printers_screen.dart';
 import '../../features/reports/reports_screen.dart';
 import '../../features/settings/settings_screen.dart';
 import '../../features/setup/setup_screen.dart';
+import '../../features/stock/stock_screen.dart';
 import '../../features/waiters/waiters_screen.dart';
 import '../state/app_state.dart';
 import '../widgets/app_shell.dart';
@@ -29,13 +28,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         return loc == '/setup' ? null : '/setup';
       }
       if (!session.isAuthenticated) {
-        return loc == '/login' ? null : '/login';
+        return loc == '/boot' ? null : '/boot';
       }
-      if (loc == '/setup' || loc == '/login' || loc == '/boot') {
+      if (loc == '/setup' || loc == '/boot') {
         return '/pos';
       }
       if (!session.isDeskOrAdmin &&
-          const {'/menu', '/waiters', '/printers', '/settings', '/reports'}.contains(loc)) {
+          const {'/menu', '/waiters', '/printers', '/settings', '/reports', '/stock'}.contains(loc)) {
         return '/pos';
       }
       return null;
@@ -51,7 +50,6 @@ final routerProvider = Provider<GoRouter>((ref) {
         ),
       ),
       GoRoute(path: '/setup', builder: (_, __) => const SetupScreen()),
-      GoRoute(path: '/login', builder: (_, __) => const LoginScreen()),
       ShellRoute(
         builder: (context, state, child) => AppShell(
           currentRoute: state.matchedLocation,
@@ -63,12 +61,12 @@ final routerProvider = Provider<GoRouter>((ref) {
             path: '/pos/order/:orderId',
             builder: (_, state) => OrderTakingScreen(orderId: state.pathParameters['orderId']!),
           ),
-          GoRoute(path: '/kds', builder: (_, __) => const KdsScreen()),
           GoRoute(path: '/menu', builder: (_, __) => const MenuScreen()),
           GoRoute(path: '/waiters', builder: (_, __) => const WaitersScreen()),
           GoRoute(path: '/printers', builder: (_, __) => const PrintersScreen()),
           GoRoute(path: '/settings', builder: (_, __) => const SettingsScreen()),
           GoRoute(path: '/reports', builder: (_, __) => const ReportsScreen()),
+          GoRoute(path: '/stock', builder: (_, __) => const StockScreen()),
         ],
       ),
     ],

@@ -26,7 +26,7 @@ const List<_NavItem> _navItems = [
   _NavItem(route: '/printers', label: 'Printers', icon: Icons.print_outlined, deskOnly: true),
   _NavItem(route: '/settings', label: 'Settings & Billing', icon: Icons.tune_rounded, deskOnly: true),
   _NavItem(route: '/reports', label: 'Sales Summary', icon: Icons.pie_chart_outline_rounded, deskOnly: true),
-  _NavItem(route: '/kds', label: 'Kitchen', icon: Icons.soup_kitchen_rounded),
+  _NavItem(route: '/stock', label: 'Stock', icon: Icons.inventory_2_outlined, deskOnly: true),
 ];
 
 class AppShell extends ConsumerWidget {
@@ -183,9 +183,7 @@ class AppShell extends ConsumerWidget {
                   tooltip: 'Account & Session',
                   offset: const Offset(0, 44),
                   onSelected: (val) async {
-                    if (val == 'logout') {
-                      await ref.read(sessionProvider.notifier).logout();
-                    } else if (val == 'refresh') {
+                    if (val == 'refresh') {
                       await ref.read(sessionProvider.notifier).refreshMe();
                     }
                   },
@@ -208,10 +206,6 @@ class AppShell extends ConsumerWidget {
                     ),
                     const PopupMenuDivider(),
                     const PopupMenuItem(value: 'refresh', child: Text('Refresh session')),
-                    const PopupMenuItem(
-                      value: 'logout',
-                      child: Text('Sign out / Switch user', style: TextStyle(color: AppColors.danger)),
-                    ),
                   ],
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 8),

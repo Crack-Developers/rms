@@ -24,7 +24,6 @@ class ApiClient {
             baseUrl: baseUrl,
             connectTimeout: const Duration(seconds: 6),
             receiveTimeout: const Duration(seconds: 15),
-            headers: {'Content-Type': 'application/json'},
           ),
         ) {
     _dio.interceptors.add(
@@ -122,7 +121,11 @@ class ApiClient {
     Map<String, dynamic>? data,
   }) async {
     try {
-      final res = await _dio.post<dynamic>(path, data: data ?? const {});
+      final res = await _dio.post<dynamic>(
+        path,
+        data: data ?? const {},
+        options: Options(contentType: Headers.jsonContentType),
+      );
       return _normalize(res.data);
     } on DioException catch (e) {
       throw _mapError(e);
@@ -134,7 +137,11 @@ class ApiClient {
     Map<String, dynamic>? data,
   }) async {
     try {
-      final res = await _dio.patch<dynamic>(path, data: data ?? const {});
+      final res = await _dio.patch<dynamic>(
+        path,
+        data: data ?? const {},
+        options: Options(contentType: Headers.jsonContentType),
+      );
       return _normalize(res.data);
     } on DioException catch (e) {
       throw _mapError(e);
@@ -146,7 +153,11 @@ class ApiClient {
     Map<String, dynamic>? data,
   }) async {
     try {
-      final res = await _dio.put<dynamic>(path, data: data ?? const {});
+      final res = await _dio.put<dynamic>(
+        path,
+        data: data ?? const {},
+        options: Options(contentType: Headers.jsonContentType),
+      );
       return _normalize(res.data);
     } on DioException catch (e) {
       throw _mapError(e);

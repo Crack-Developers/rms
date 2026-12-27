@@ -12,7 +12,7 @@ import { computeBusinessDate, nowIso } from '../../common/time.js';
 import { createAuthMiddleware, resolveBranchId } from '../../middleware/auth.js';
 import type { RealtimeHub } from '../../realtime/socket.js';
 import { formatKotTicketText, type PrintingService } from '../printing/printing.service.js';
-import { deductCookedStockForOrder } from '../stock/stock.service.js';
+import { deductStockForOrder } from '../stock/stock.service.js';
 
 export function recalculateOrderTotals(db: SqliteDb, orderId: string, branchId: string): void {
   const order = db.prepare('SELECT discount_type, discount_value FROM orders WHERE id = ?').get(orderId) as
@@ -21,8 +21,8 @@ export function recalculateOrderTotals(db: SqliteDb, orderId: string, branchId: 
   if (!order) return;
 
   const settings = db
-    .prepare('SELECT tax_inclusive, round_grand_total FROM branch_settings WHERE branch_id = ?')
-    .get(branchId) as { tax_inclusive: number; round_grand_total: number } | undefined;
+    .prepare('SELECT gst_enabled, tax_inclusive, round_grand_total FROM branch_settings WHERE branch_id = ?')
+    .get(branchId) as { gst_enabled?: number; tax_inclusive: number; round_grand_total: number } | undefined;
 
   const lines = db
     .prepare(
@@ -34,6 +34,7 @@ export function recalculateOrderTotals(db: SqliteDb, orderId: string, branchId: 
     lines: lines.map((l) => ({ billableTotal: l.billable_total, taxRate: l.tax_rate })),
     discountType: order.discount_type,
     discountValue: order.discount_value,
+    gstEnabled: Boolean(settings?.gst_enabled ?? 1),
     taxInclusive: Boolean(settings?.tax_inclusive),
     roundGrandTotal: Boolean(settings?.round_grand_total ?? 1),
   });
@@ -52,6 +53,38 @@ export function recalculateOrderTotals(db: SqliteDb, orderId: string, branchId: 
     nowIso(),
     orderId
   );
+
+  // Keep any linked UNPAID bill (and its tax lines) synchronized after dish cancellations.
+  const unpaidBill = db
+    .prepare("SELECT id FROM bills WHERE order_id = ? AND is_credit_note = 0 AND status = 'UNPAID' ORDER BY created_at DESC LIMIT 1")
+    .get(orderId) as { id: string } | undefined;
+  if (unpaidBill) {
+    const ts = nowIso();
+    db.prepare(
+      `UPDATE bills
+       SET subtotal = ?, discount_amount = ?, taxable_value = ?, cgst_amount = ?, sgst_amount = ?,
+           rounding_adjustment = ?, grand_total = ?, updated_at = ?, sync_version = sync_version + 1
+       WHERE id = ?`
+    ).run(
+      calc.subtotal,
+      calc.discountAmount,
+      calc.taxableValue,
+      calc.cgstAmount,
+      calc.sgstAmount,
+      calc.roundingAdjustment,
+      calc.grandTotal,
+      ts,
+      unpaidBill.id
+    );
+    db.prepare('DELETE FROM bill_tax_lines WHERE bill_id = ?').run(unpaidBill.id);
+    for (const tl of calc.taxLines) {
+      db.prepare(
+        `INSERT INTO bill_tax_lines
+          (id, bill_id, tax_rate, taxable_value, cgst_rate, cgst_amount, sgst_rate, sgst_amount, created_at, sync_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+      ).run(randomUUID(), unpaidBill.id, tl.taxRate, tl.taxableValue, tl.cgstRate, tl.cgstAmount, tl.sgstRate, tl.sgstAmount, ts);
+    }
+  }
 }
 
 export function registerOrderRoutes(
@@ -514,9 +547,9 @@ export function registerOrderRoutes(
     const body = z
       .object({
         quantity: z.coerce.number().int().min(1),
-        reason: z.string().trim().min(2, 'Cancellation reason is required').max(200),
+        reason: z.string().trim().max(200).optional(),
       })
-      .parse(request.body);
+      .parse(request.body ?? {});
 
     const line = db
       .prepare(
@@ -526,13 +559,54 @@ export function registerOrderRoutes(
       )
       .get(lineId, branchId) as Record<string, unknown> | undefined;
     if (!line) throw new NotFoundError('Order line not found');
-    if (['BILLED', 'SETTLED', 'CANCELLED'].includes(line.order_status as string)) {
-      throw new ConflictError('Cannot cancel items on a billed, settled, or cancelled order');
+    if (['SETTLED', 'CANCELLED'].includes(line.order_status as string)) {
+      throw new ConflictError('Cannot cancel items on a settled or cancelled order');
+    }
+
+    const isBilled = line.order_status === 'BILLED';
+    const unpaidBill = isBilled
+      ? (db
+          .prepare("SELECT id, is_saved, grand_total FROM bills WHERE order_id = ? AND is_credit_note = 0 AND status = 'UNPAID' ORDER BY created_at DESC LIMIT 1")
+          .get(line.order_id) as { id: string; is_saved: number; grand_total: number } | undefined)
+      : undefined;
+
+    if (isBilled && !unpaidBill) {
+      throw new ConflictError('Cannot cancel items on a paid or closed bill');
+    }
+
+    const wasFired = Boolean(line.kot_id);
+    const normalizedReason = body.reason && body.reason.length > 0 ? body.reason : null;
+    if ((wasFired || isBilled) && (!normalizedReason || normalizedReason.length < 2)) {
+      throw new BadRequestError('Cancellation reason is required for billed or KOT items');
     }
 
     const currentBillable = line.billable_quantity as number;
     if (body.quantity > currentBillable) {
       throw new BadRequestError(`Cannot cancel ${body.quantity}; only ${currentBillable} remaining`);
+    }
+
+    if (unpaidBill) {
+      // Prevent cancelling the very last billable item on an issued unpaid bill.
+      const remainingOther = (
+        db
+          .prepare(
+            "SELECT COUNT(*) as cnt FROM order_lines WHERE order_id = ? AND id != ? AND deleted_at IS NULL AND status != 'CANCELLED' AND billable_quantity > 0"
+          )
+          .get(line.order_id, lineId) as { cnt: number }
+      ).cnt;
+      if (remainingOther === 0 && body.quantity === currentBillable) {
+        throw new ConflictError('Cannot remove the last item on a bill. Void the bill or cancel the order instead.');
+      }
+
+      // Check existing partial payments don't exceed the reduced line total.
+      const alreadyPaid = (
+        db
+          .prepare('SELECT COALESCE(SUM(CASE WHEN is_reversal = 0 THEN amount ELSE -amount END), 0) as paid FROM payments WHERE bill_id = ?')
+          .get(unpaidBill.id) as { paid: number }
+      ).paid;
+      if (alreadyPaid > 0) {
+        throw new ConflictError('Partial payments are already recorded on this bill; void the bill before cancelling dishes.');
+      }
     }
 
     const ts = nowIso();
@@ -547,10 +621,10 @@ export function registerOrderRoutes(
          SET cancelled_quantity = ?, billable_quantity = ?, billable_total = ?, status = ?,
              last_cancelled_reason = ?, last_cancelled_by = ?, last_cancelled_at = ?, updated_at = ?, sync_version = sync_version + 1
          WHERE id = ?`
-      ).run(newCancelled, newBillable, unitPrice * newBillable, newStatus, body.reason, request.actor!.userId, ts, ts, lineId);
+      ).run(newCancelled, newBillable, unitPrice * newBillable, newStatus, normalizedReason, request.actor!.userId, ts, ts, lineId);
 
       // Fired items create waste_events
-      if (line.kot_id) {
+      if (wasFired) {
         const wasteId = randomUUID();
         const corePerUnit = (line.core as number | null) ?? null;
         const coreWasted = corePerUnit !== null ? corePerUnit * body.quantity : null;
@@ -572,7 +646,7 @@ export function registerOrderRoutes(
           coreWasted,
           unitPrice,
           wasteValue,
-          body.reason,
+          normalizedReason,
           request.actor!.userId,
           line.kot_id,
           ts
@@ -587,8 +661,8 @@ export function registerOrderRoutes(
         action: 'ORDER_LINE_CANCELLED',
         entityType: 'order_lines',
         entityId: lineId,
-        reason: body.reason,
-        after: { cancelledQty: body.quantity, wasFired: Boolean(line.kot_id) },
+        reason: normalizedReason ?? undefined,
+        after: { cancelledQty: body.quantity, wasFired },
         ipAddress: request.ip,
       });
 
@@ -602,7 +676,9 @@ export function registerOrderRoutes(
   app.post('/orders/:id/cancel', { preHandler: requireAuth }, async (request) => {
     const branchId = resolveBranchId(db, request.actor);
     const { id: orderId } = z.object({ id: z.string().uuid() }).parse(request.params);
-    const { reason } = z.object({ reason: z.string().trim().min(2).max(200) }).parse(request.body);
+    const rawBody = z
+      .object({ reason: z.string().trim().max(200).optional() })
+      .parse(request.body ?? {});
 
     const existing = db.prepare('SELECT * FROM orders WHERE id = ? AND branch_id = ? AND deleted_at IS NULL').get(orderId, branchId) as
       | Record<string, unknown>
@@ -612,19 +688,24 @@ export function registerOrderRoutes(
       throw new ConflictError(`Cannot cancel order in ${existing.status} state`);
     }
 
+    const activeLines = db
+      .prepare("SELECT * FROM order_lines WHERE order_id = ? AND deleted_at IS NULL AND status != 'CANCELLED' AND billable_quantity > 0")
+      .all(orderId) as Array<Record<string, unknown>>;
+    const hasFiredLines = activeLines.some((l) => Boolean(l.kot_id));
+    const normalizedReason = rawBody.reason && rawBody.reason.length > 0 ? rawBody.reason : null;
+    if (hasFiredLines && (!normalizedReason || normalizedReason.length < 2)) {
+      throw new BadRequestError('Cancellation reason is required because items were sent to KOT');
+    }
+
     const ts = nowIso();
     const detail = withTransaction(db, () => {
-      const lines = db
-        .prepare("SELECT * FROM order_lines WHERE order_id = ? AND deleted_at IS NULL AND status != 'CANCELLED' AND billable_quantity > 0")
-        .all(orderId) as Array<Record<string, unknown>>;
-
-      for (const l of lines) {
+      for (const l of activeLines) {
         const qtyToCancel = l.billable_quantity as number;
         const unitPrice = l.unit_price as number;
         db.prepare(
           `UPDATE order_lines SET cancelled_quantity = quantity, billable_quantity = 0, billable_total = 0, status = 'CANCELLED',
            last_cancelled_reason = ?, last_cancelled_by = ?, last_cancelled_at = ?, updated_at = ? WHERE id = ?`
-        ).run(reason, request.actor!.userId, ts, ts, l.id);
+        ).run(normalizedReason, request.actor!.userId, ts, ts, l.id);
 
         if (l.kot_id) {
           const coreWasted = l.core !== null && l.core !== undefined ? (l.core as number) * qtyToCancel : null;
@@ -645,7 +726,7 @@ export function registerOrderRoutes(
             coreWasted,
             unitPrice,
             unitPrice * qtyToCancel,
-            reason,
+            normalizedReason,
             request.actor!.userId,
             l.kot_id,
             ts
@@ -655,7 +736,7 @@ export function registerOrderRoutes(
 
       db.prepare(
         "UPDATE orders SET status = 'CANCELLED', subtotal = 0, discount_amount = 0, tax_amount = 0, cgst_amount = 0, sgst_amount = 0, grand_total = 0, cancelled_reason = ?, cancelled_by = ?, updated_at = ?, sync_version = sync_version + 1 WHERE id = ?"
-      ).run(reason, request.actor!.userId, ts, orderId);
+      ).run(normalizedReason, request.actor!.userId, ts, orderId);
 
       if (existing.table_id) {
         const remaining = (
@@ -674,7 +755,7 @@ export function registerOrderRoutes(
         action: 'ORDER_CANCELLED',
         entityType: 'orders',
         entityId: orderId,
-        reason,
+        reason: normalizedReason ?? undefined,
         ipAddress: request.ip,
       });
 
@@ -911,6 +992,16 @@ export function registerOrderRoutes(
       .prepare("SELECT id FROM print_jobs WHERE ref_id = ? AND job_type = 'KOT' ORDER BY created_at DESC LIMIT 1")
       .get(kotId) as { id: string } | undefined;
 
+    const printerId =
+      (kot.printer_id as string | null) ?? printingService.resolveKotPrinterId(branchId, null, '', null);
+    const settings = db
+      .prepare('SELECT paper_width_mm FROM branch_settings WHERE branch_id = ?')
+      .get(branchId) as { paper_width_mm: number } | undefined;
+    const printer = printerId
+      ? (db.prepare('SELECT paper_width_mm FROM printers WHERE id = ?').get(printerId) as { paper_width_mm: number } | undefined)
+      : undefined;
+    const paperWidthMm = printer?.paper_width_mm ?? settings?.paper_width_mm ?? 80;
+
     const payload = formatKotTicketText({
       branchName: kot.branch_name as string,
       kotNumber: kot.kot_number as string,
@@ -920,7 +1011,7 @@ export function registerOrderRoutes(
       serviceType: kot.service_type as string,
       waiterName: (kot.waiter_name as string | null) ?? request.actor!.fullName,
       firedAt: kot.fired_at as string,
-      paperWidthMm: 80,
+      paperWidthMm,
       isReprint: true,
       items: items.map((l) => ({
         dishName: l.dish_name as string,
@@ -929,9 +1020,6 @@ export function registerOrderRoutes(
         note: (l.note as string | null) ?? null,
       })),
     });
-
-    const printerId =
-      (kot.printer_id as string | null) ?? printingService.resolveKotPrinterId(branchId, null, '', null);
 
     const jobId = printingService.enqueuePrintJob({
       branchId,
@@ -1042,7 +1130,7 @@ export function registerOrderRoutes(
         "UPDATE orders SET status = 'SETTLED', closed_at = COALESCE(closed_at, ?), settled_at = COALESCE(settled_at, ?), updated_at = ?, sync_version = sync_version + 1 WHERE id = ?"
       ).run(ts, ts, ts, orderId);
 
-      const stockDeduction = deductCookedStockForOrder(db, {
+      const stockDeduction = deductStockForOrder(db, {
         branchId,
         orderId,
         billId: bill.id,
@@ -1074,6 +1162,7 @@ export function registerOrderRoutes(
         ...loadOrderDetail(orderId, branchId),
         stockWarnings: stockDeduction.warnings,
         stockDeductionCount: stockDeduction.deductions,
+        stockTypes: stockDeduction.stockTypes,
       };
     });
 
@@ -1081,7 +1170,7 @@ export function registerOrderRoutes(
     if (detail.stockDeductionCount > 0) {
       realtime.emitBranch(branchId, 'inventory:changed', {
         branchId,
-        stockType: 'COOKED',
+        stockTypes: 'stockTypes' in detail ? detail.stockTypes : ['COOKED'],
         orderId,
         warnings: detail.stockWarnings,
       });

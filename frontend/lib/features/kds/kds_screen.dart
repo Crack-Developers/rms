@@ -71,8 +71,9 @@ class _KdsScreenState extends ConsumerState<KdsScreen> {
               const Spacer(),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
                   foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.2)),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.45), width: 1.2),
                 ),
                 onPressed: _load,
                 icon: const Icon(Icons.refresh, size: 17),

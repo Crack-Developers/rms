@@ -278,9 +278,6 @@ void main() {
             }
           };
         }
-        if (req.path == '/bills/bill-1/print') {
-          return {'queued': true, 'job_id': 'pj-1', 'printer_id': 'pr-1'};
-        }
         if (req.path == '/bills/bill-1/settle') {
           return {
             'bill': {
@@ -369,9 +366,6 @@ void main() {
 
       final bill = await svcRepo.generateBill(orderId: 'ord-1', waiterMarkedPaid: true);
       expect(bill.billNumber, 'INV-1');
-
-      final printed = await svcRepo.printBill('bill-1');
-      expect(printed.queued, isTrue);
 
       final settled = await svcRepo.settleBill(
         'bill-1',

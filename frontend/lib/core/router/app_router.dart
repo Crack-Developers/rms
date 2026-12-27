@@ -65,7 +65,12 @@ final routerProvider = Provider<GoRouter>((ref) {
           GoRoute(path: '/waiters', builder: (_, __) => const WaitersScreen()),
           GoRoute(path: '/printers', builder: (_, __) => const PrintersScreen()),
           GoRoute(path: '/settings', builder: (_, __) => const SettingsScreen()),
-          GoRoute(path: '/reports', builder: (_, __) => const ReportsScreen()),
+          GoRoute(
+            path: '/reports',
+            builder: (_, state) => ReportsScreen(
+              initialView: state.uri.queryParameters['tab'] ?? 'sales',
+            ),
+          ),
           GoRoute(path: '/stock', builder: (_, __) => const StockScreen()),
         ],
       ),

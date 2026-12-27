@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../network/api_client.dart';
@@ -96,17 +97,30 @@ class SessionController extends StateNotifier<SessionState> {
   SessionController(this._api, this._socket, {this.cliServerUrl}) : super(const SessionState()) {
     _socket.connectionChanges.listen((connected) {
       state = state.copyWith(socketConnected: connected);
+      if (connected) {
+        refreshLanInfo();
+      }
     });
     _socket.events.listen((evt) {
       if (evt.name == 'settings:changed') {
         refreshMe();
       }
     });
+    _lanRefreshTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      refreshLanInfo();
+    });
   }
 
   final ApiClient _api;
   final SocketService _socket;
   final String? cliServerUrl;
+  Timer? _lanRefreshTimer;
+
+  @override
+  void dispose() {
+    _lanRefreshTimer?.cancel();
+    super.dispose();
+  }
 
   static const _kServerUrlKey = 'campbee_server_url';
   static const _kTokenKey = 'campbee_auth_token';
@@ -239,6 +253,18 @@ class SessionController extends StateNotifier<SessionState> {
       branch: resolvedBranch,
       clearError: true,
     );
+  }
+
+  Future<void> refreshLanInfo() async {
+    if (state.loading || state.bootstrapError != null) return;
+    try {
+      final health = await _api.get('/health');
+      final lanHost = (health['lanHost'] as String?) ?? state.lanHost;
+      final lanPort = (health['lanPort'] as int?) ?? state.lanPort;
+      if (lanHost != state.lanHost || lanPort != state.lanPort) {
+        state = state.copyWith(lanHost: lanHost, lanPort: lanPort);
+      }
+    } catch (_) {}
   }
 
   Future<void> refreshMe() async {

@@ -100,7 +100,9 @@ export function calculateBill(input: {
   discountValue: number;
   taxInclusive: boolean;
   roundGrandTotal: boolean;
+  gstEnabled?: boolean;
 }): BillCalculationResult {
+  const gstEnabled = input.gstEnabled ?? true;
   const subtotal = input.lines.reduce((s, l) => s + l.billableTotal, 0);
   const discountAmount = computeDiscountPaise(input.discountType, input.discountValue, subtotal);
   const shares = apportionPaise(
@@ -112,11 +114,12 @@ export function calculateBill(input: {
 
   input.lines.forEach((line, idx) => {
     const net = line.billableTotal - (shares[idx] ?? 0);
-    const { taxable, tax } = splitLineTax(net, line.taxRate, input.taxInclusive);
-    const bucket = byRate.get(line.taxRate) ?? { taxable: 0, tax: 0 };
+    const effectiveRate = gstEnabled ? line.taxRate : 0;
+    const { taxable, tax } = splitLineTax(net, effectiveRate, input.taxInclusive);
+    const bucket = byRate.get(effectiveRate) ?? { taxable: 0, tax: 0 };
     bucket.taxable += taxable;
     bucket.tax += tax;
-    byRate.set(line.taxRate, bucket);
+    byRate.set(effectiveRate, bucket);
   });
 
   const taxLines: BillTaxLineResult[] = [];
@@ -130,14 +133,16 @@ export function calculateBill(input: {
     taxableValue += bucket.taxable;
     cgstAmount += cgst;
     sgstAmount += sgst;
-    taxLines.push({
-      taxRate: rate,
-      taxableValue: bucket.taxable,
-      cgstRate: rate / 2,
-      cgstAmount: cgst,
-      sgstRate: rate / 2,
-      sgstAmount: sgst,
-    });
+    if (gstEnabled || rate > 0) {
+      taxLines.push({
+        taxRate: rate,
+        taxableValue: bucket.taxable,
+        cgstRate: rate / 2,
+        cgstAmount: cgst,
+        sgstRate: rate / 2,
+        sgstAmount: sgst,
+      });
+    }
   }
 
   const taxAmount = cgstAmount + sgstAmount;

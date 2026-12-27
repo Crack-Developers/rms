@@ -42,6 +42,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
   final _floorCodeCtrl = TextEditingController();
 
   int _paperWidthMm = 80;
+  bool _gstEnabled = true;
   bool _taxInclusive = false;
   bool _roundGrandTotal = true;
   String _billPeriod = 'DAILY';
@@ -98,6 +99,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
       _floorCodeCtrl.text = (s['floor_code'] as String?) ?? '';
 
       _paperWidthMm = (s['paper_width_mm'] as int?) ?? 80;
+      _gstEnabled = (s['gst_enabled'] ?? 1) == 1;
       _taxInclusive = s['tax_inclusive'] == 1;
       _roundGrandTotal = s['round_grand_total'] == 1;
       _billPeriod = (s['bill_number_period'] as String?) ?? 'DAILY';
@@ -132,6 +134,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
           'gstin': _gstinCtrl.text.trim().isEmpty ? null : _gstinCtrl.text.trim().toUpperCase(),
           'paperWidthMm': _paperWidthMm,
           'defaultTaxRate': double.tryParse(_taxRateCtrl.text.trim()) ?? 5.0,
+          'gstEnabled': _gstEnabled,
           'taxInclusive': _taxInclusive,
           'roundGrandTotal': _roundGrandTotal,
         }),
@@ -171,6 +174,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
         'headerLine': _taglineCtrl.text.trim().isEmpty ? null : _taglineCtrl.text.trim(),
         'footerMessage': _footerCtrl.text.trim().isEmpty ? null : _footerCtrl.text.trim(),
         'defaultTaxRate': double.tryParse(_taxRateCtrl.text.trim()) ?? 5.0,
+        'gstEnabled': _gstEnabled,
         'taxInclusive': _taxInclusive,
         'roundGrandTotal': _roundGrandTotal,
         'businessDayStart': _dayStartCtrl.text.trim(),
@@ -431,8 +435,47 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
                 Row(
                   children: [
                     Expanded(
+                      child: SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Enable GST (CGST / SGST)', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                        subtitle: Text(
+                          _gstEnabled ? 'GST calculated on bills' : 'No GST charged or printed on bills',
+                          style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                        ),
+                        value: _gstEnabled,
+                        activeTrackColor: AppColors.gold,
+                        onChanged: (v) {
+                          setState(() => _gstEnabled = v);
+                          _markDirty();
+                        },
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Round grand total', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                        subtitle: const Text(
+                          'Round final bill to nearest ₹1',
+                          style: TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
+                        ),
+                        value: _roundGrandTotal,
+                        activeTrackColor: AppColors.gold,
+                        onChanged: (v) {
+                          setState(() => _roundGrandTotal = v);
+                          _markDirty();
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
                       child: TextField(
                         controller: _taxRateCtrl,
+                        enabled: _gstEnabled,
                         keyboardType: TextInputType.number,
                         decoration: const InputDecoration(labelText: 'Default GST rate (%)'),
                         onChanged: (_) => _markDirty(),
@@ -445,22 +488,12 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
                         title: const Text('Tax-inclusive pricing', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
                         value: _taxInclusive,
                         activeTrackColor: AppColors.gold,
-                        onChanged: (v) {
-                          setState(() => _taxInclusive = v);
-                          _markDirty();
-                        },
-                      ),
-                    ),
-                    Expanded(
-                      child: SwitchListTile(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text('Round grand total', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
-                        value: _roundGrandTotal,
-                        activeTrackColor: AppColors.gold,
-                        onChanged: (v) {
-                          setState(() => _roundGrandTotal = v);
-                          _markDirty();
-                        },
+                        onChanged: _gstEnabled
+                            ? (v) {
+                                setState(() => _taxInclusive = v);
+                                _markDirty();
+                              }
+                            : null,
                       ),
                     ),
                   ],
@@ -688,8 +721,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> with SingleTick
                   )),
               const Text('--------------------------------', textAlign: TextAlign.center),
               _monoRow('Subtotal', formatPaise(sb['subtotal'])),
-              _monoRow('CGST', formatPaise(sb['cgstAmount'])),
-              _monoRow('SGST', formatPaise(sb['sgstAmount'])),
+              if (sb['gstEnabled'] != false && (((sb['cgstAmount'] as int?) ?? 0) > 0 || ((sb['sgstAmount'] as int?) ?? 0) > 0)) ...[
+                _monoRow('CGST', formatPaise(sb['cgstAmount'])),
+                _monoRow('SGST', formatPaise(sb['sgstAmount'])),
+              ],
               if ((sb['roundingAdjustment'] as int? ?? 0) != 0)
                 _monoRow('Rounding', formatPaise(sb['roundingAdjustment'])),
               const Text('--------------------------------', textAlign: TextAlign.center),

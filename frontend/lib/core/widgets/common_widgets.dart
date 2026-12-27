@@ -213,7 +213,7 @@ Future<bool> confirmDestructiveDialog(
       actions: [
         TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
         ElevatedButton(
-          style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger),
+          style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger, foregroundColor: Colors.white),
           onPressed: () => Navigator.pop(ctx, true),
           child: Text(confirmLabel),
         ),

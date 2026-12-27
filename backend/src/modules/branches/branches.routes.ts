@@ -32,6 +32,7 @@ const UpdateSettingsSchema = z.object({
   headerLine: z.string().trim().max(200).optional().nullable(),
   footerMessage: z.string().trim().max(200).optional().nullable(),
   defaultTaxRate: z.coerce.number().min(0).max(50).optional(),
+  gstEnabled: z.boolean().optional(),
   taxInclusive: z.boolean().optional(),
   roundGrandTotal: z.boolean().optional(),
   businessDayStart: z.string().regex(TIME_REGEX).optional(),
@@ -66,6 +67,7 @@ const SampleBillSchema = z.object({
   gstin: z.string().optional().nullable(),
   paperWidthMm: z.coerce.number().optional(),
   defaultTaxRate: z.coerce.number().min(0).max(50).optional(),
+  gstEnabled: z.boolean().optional(),
   taxInclusive: z.boolean().optional(),
   roundGrandTotal: z.boolean().optional(),
 });
@@ -145,7 +147,7 @@ export function registerBranchRoutes(
         db.prepare(
           `UPDATE branch_settings
            SET restaurant_name = ?, header_line = ?, footer_message = ?,
-               default_tax_rate = ?, tax_inclusive = ?, round_grand_total = ?,
+               default_tax_rate = ?, gst_enabled = ?, tax_inclusive = ?, round_grand_total = ?,
                business_day_start = ?, bill_number_period = ?, bill_number_format = ?,
                bill_number_prefix = ?, floor_code = ?, reservation_grace_minutes = ?,
                paper_width_mm = ?, updated_at = ?, sync_version = sync_version + 1
@@ -155,6 +157,7 @@ export function registerBranchRoutes(
           body.headerLine !== undefined ? body.headerLine : curSettings.header_line,
           body.footerMessage !== undefined ? body.footerMessage : curSettings.footer_message,
           body.defaultTaxRate ?? curSettings.default_tax_rate,
+          body.gstEnabled !== undefined ? (body.gstEnabled ? 1 : 0) : (curSettings.gst_enabled ?? 1),
           body.taxInclusive !== undefined ? (body.taxInclusive ? 1 : 0) : curSettings.tax_inclusive,
           body.roundGrandTotal !== undefined ? (body.roundGrandTotal ? 1 : 0) : curSettings.round_grand_total,
           body.businessDayStart ?? curSettings.business_day_start,
@@ -260,6 +263,8 @@ export function registerBranchRoutes(
     const { branch, settings } = loadFullSettings(branchId);
 
     const taxRate = body.defaultTaxRate ?? (settings.default_tax_rate as number) ?? 5.0;
+    const gstEnabled =
+      body.gstEnabled !== undefined ? body.gstEnabled : Boolean(settings.gst_enabled ?? 1);
     const taxInclusive =
       body.taxInclusive !== undefined ? body.taxInclusive : Boolean(settings.tax_inclusive);
     const roundGrandTotal =
@@ -273,6 +278,7 @@ export function registerBranchRoutes(
       lines: sampleItems.map((i) => ({ billableTotal: i.billableTotal, taxRate: i.taxRate })),
       discountType: 'NONE',
       discountValue: 0,
+      gstEnabled,
       taxInclusive,
       roundGrandTotal,
     });
@@ -288,8 +294,9 @@ export function registerBranchRoutes(
     return {
       tradingName,
       tagline,
-      gstin,
-      gstinWarning: !gstin ? 'No GSTIN set — a tax invoice needs one' : null,
+      gstin: gstEnabled ? gstin : null,
+      gstEnabled,
+      gstinWarning: gstEnabled && !gstin ? 'No GSTIN set — a tax invoice needs one' : null,
       footerMessage,
       paperWidthMm: body.paperWidthMm ?? (settings.paper_width_mm as number) ?? 80,
       billNo: 'SPECIMEN',

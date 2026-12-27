@@ -15,6 +15,7 @@ class OrderViewState {
   final BillRecord? bill;
   final List<MenuCategory> categories;
   final List<MenuDish> dishes;
+  final String selectedItemType; // FOOD | BOTTLE
   final String? selectedCategoryId;
   final String menuSearch;
   final bool isLoading;
@@ -28,6 +29,7 @@ class OrderViewState {
     this.bill,
     this.categories = const [],
     this.dishes = const [],
+    this.selectedItemType = 'FOOD',
     this.selectedCategoryId,
     this.menuSearch = '',
     this.isLoading = false,
@@ -35,9 +37,18 @@ class OrderViewState {
     this.errorMessage,
   });
 
+  List<MenuCategory> get filteredCategories =>
+      categories.where((c) => c.itemType == selectedItemType).toList();
+
+  int get foodCount => dishes.where((d) => d.itemType != 'BOTTLE').length;
+  int get bottleCount => dishes.where((d) => d.itemType == 'BOTTLE').length;
+
   List<MenuDish> get filteredDishes {
     final q = menuSearch.trim().toLowerCase();
     return dishes.where((d) {
+      if (d.itemType != selectedItemType) {
+        return false;
+      }
       if (selectedCategoryId != null && d.categoryId != selectedCategoryId) {
         return false;
       }
@@ -59,6 +70,7 @@ class OrderViewState {
     bool clearBill = false,
     List<MenuCategory>? categories,
     List<MenuDish>? dishes,
+    String? selectedItemType,
     String? selectedCategoryId,
     bool clearCategory = false,
     String? menuSearch,
@@ -74,6 +86,7 @@ class OrderViewState {
       bill: clearBill ? null : (bill ?? this.bill),
       categories: categories ?? this.categories,
       dishes: dishes ?? this.dishes,
+      selectedItemType: selectedItemType ?? this.selectedItemType,
       selectedCategoryId:
           clearCategory ? null : (selectedCategoryId ?? this.selectedCategoryId),
       menuSearch: menuSearch ?? this.menuSearch,
@@ -260,6 +273,13 @@ class OrderController extends StateNotifier<OrderViewState> {
     } catch (_) {}
   }
 
+  void selectItemType(String itemType) {
+    state = state.copyWith(
+      selectedItemType: itemType,
+      clearCategory: true,
+    );
+  }
+
   void selectCategory(String? catId) {
     state = state.copyWith(
       selectedCategoryId: catId,
@@ -399,20 +419,6 @@ class OrderController extends StateNotifier<OrderViewState> {
       );
       await refreshOrder();
       return bill;
-    } finally {
-      state = state.copyWith(isBusy: false);
-    }
-  }
-
-  Future<({bool queued, String? jobId, String? printerId})> printBill({
-    required String billId,
-    bool isReprint = false,
-  }) async {
-    state = state.copyWith(isBusy: true, clearError: true);
-    try {
-      final res = await _repo.printBill(billId, isReprint: isReprint);
-      await refreshOrder();
-      return res;
     } finally {
       state = state.copyWith(isBusy: false);
     }

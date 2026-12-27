@@ -29,6 +29,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
   List<dynamic> _waiters = [];
 
   String? _selectedCategoryId;
+  String _itemTypeFilter = 'FOOD'; // FOOD | BOTTLE
   final _searchCtrl = TextEditingController();
   String _search = '';
   StreamSubscription<RealtimeEvent>? _sub;
@@ -355,7 +356,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Back')),
             ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger),
+              style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger, foregroundColor: Colors.white),
               onPressed: () {
                 if (reasonCtrl.text.trim().length < 2) {
                   setS(() => reasonError = 'Please enter a reason (min 2 characters)');
@@ -519,7 +520,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: AppColors.onHoldFg),
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.onHoldFg, foregroundColor: Colors.white),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Hold Table'),
           ),
@@ -697,7 +698,12 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
     final canCloseOrder = !hasActiveKitchenItems && !isSettled && !isCancelled && !hasFinalUnpaidBill;
     final showHoldButton = order['table_id'] != null && !isSettled && (isOnHold || !hasCartItems);
 
+    final visibleCategories = _categories
+        .where((c) => ((c['item_type'] as String?) ?? 'FOOD') == _itemTypeFilter)
+        .toList();
     final filteredDishes = _dishes.where((d) {
+      final dType = (d['item_type'] as String?) ?? 'FOOD';
+      if (dType != _itemTypeFilter) return false;
       if (_selectedCategoryId != null && d['category_id'] != _selectedCategoryId) return false;
       if (_search.trim().isNotEmpty) {
         final q = _search.trim().toLowerCase();
@@ -719,8 +725,9 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
             children: [
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
                   foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.22)),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.45), width: 1.2),
                 ),
                 onPressed: () => context.go('/pos'),
                 icon: const Icon(Icons.arrow_back, size: 17),
@@ -839,8 +846,9 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
               ],
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
                   foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.22)),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.45), width: 1.2),
                 ),
                 onPressed: _splitOrderModal,
                 icon: const Icon(Icons.call_split_rounded, size: 16),
@@ -849,8 +857,9 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
                   foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.22)),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.45), width: 1.2),
                 ),
                 onPressed: () => showOrderHistoryDialog(context, api: api, singleOrderId: widget.orderId),
                 icon: const Icon(Icons.history_rounded, size: 16),
@@ -909,20 +918,38 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                               scrollDirection: Axis.horizontal,
                               children: [
                                 Padding(
+                                  padding: const EdgeInsets.only(right: 10),
+                                  child: SegmentedButton<String>(
+                                    segments: const [
+                                      ButtonSegment(value: 'FOOD', label: Text('Food', style: TextStyle(fontSize: 12))),
+                                      ButtonSegment(value: 'BOTTLE', icon: Icon(Icons.liquor, size: 14), label: Text('Bottles', style: TextStyle(fontSize: 12))),
+                                    ],
+                                    selected: {_itemTypeFilter},
+                                    onSelectionChanged: (s) => setState(() {
+                                      _itemTypeFilter = s.first;
+                                      _selectedCategoryId = null;
+                                    }),
+                                    style: SegmentedButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                    ),
+                                  ),
+                                ),
+                                Padding(
                                   padding: const EdgeInsets.only(right: 8),
                                   child: ChoiceChip(
                                     label: const Text('All'),
                                     selected: _selectedCategoryId == null,
                                     selectedColor: AppColors.gold,
                                     labelStyle: TextStyle(
-                                      color: _selectedCategoryId == null ? Colors.white : AppColors.textPrimary,
+                                      color: _selectedCategoryId == null ? AppColors.navyDark : AppColors.textPrimary,
                                       fontWeight: FontWeight.w700,
                                       fontSize: 12.5,
                                     ),
                                     onSelected: (_) => setState(() => _selectedCategoryId = null),
                                   ),
                                 ),
-                                ..._categories.map((c) {
+                                ...visibleCategories.map((c) {
                                   final sel = _selectedCategoryId == c['id'];
                                   return Padding(
                                     padding: const EdgeInsets.only(right: 8),
@@ -931,8 +958,8 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                       selected: sel,
                                       selectedColor: AppColors.gold,
                                       labelStyle: TextStyle(
-                                        color: sel ? Colors.white : AppColors.textPrimary,
-                                        fontWeight: FontWeight.w600,
+                                        color: sel ? AppColors.navyDark : AppColors.textPrimary,
+                                        fontWeight: FontWeight.w700,
                                         fontSize: 12.5,
                                       ),
                                       onSelected: (_) => setState(() => _selectedCategoryId = c['id'] as String),
@@ -1296,7 +1323,8 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                             _CartRow('Subtotal', formatPaise(order['subtotal'])),
                             if ((order['discount_amount'] as int? ?? 0) > 0)
                               _CartRow('Discount', '-${formatPaise(order['discount_amount'])}'),
-                            _CartRow('Tax (GST)', formatPaise(order['tax_amount'])),
+                            if ((order['tax_amount'] as int? ?? 0) > 0)
+                              _CartRow('Tax (GST)', formatPaise(order['tax_amount'])),
                             const Divider(height: 12),
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1352,13 +1380,36 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                               children: [
                                 Expanded(
                                   child: OutlinedButton.icon(
-                                    onPressed: lines.isEmpty
+                                    onPressed: (lines.isEmpty || _busy)
                                         ? null
                                         : () async {
+                                            Map<String, dynamic> detailToShow = _detail!;
+                                            if (bill == null) {
+                                              // Generate UNPAID bill immediately (no printing before payment)
+                                              // and go straight into the Billing screen.
+                                              setState(() => _busy = true);
+                                              try {
+                                                await api.post('/bills', data: {
+                                                  'orderId': order['id'],
+                                                  'saveOnly': false,
+                                                  'autoPrint': false,
+                                                });
+                                                await _loadAll(silent: true);
+                                                if (_detail != null) {
+                                                  detailToShow = _detail!;
+                                                }
+                                              } catch (e) {
+                                                if (mounted) showAppToast(context, e.toString(), isError: true);
+                                                return;
+                                              } finally {
+                                                if (mounted) setState(() => _busy = false);
+                                              }
+                                            }
+                                            if (!context.mounted) return;
                                             final closed = await showBillSettlementDialog(
                                               context,
                                               api: api,
-                                              orderDetail: _detail!,
+                                              orderDetail: detailToShow,
                                               isDeskOrAdmin: session.isDeskOrAdmin,
                                               onChanged: () => _loadAll(silent: true),
                                             );
@@ -1367,7 +1418,7 @@ class _OrderTakingScreenState extends ConsumerState<OrderTakingScreen> {
                                             }
                                           },
                                     icon: const Icon(Icons.receipt_long_rounded, size: 17),
-                                    label: Text(bill != null ? 'Bill & Pay' : 'Generate Bill'),
+                                    label: Text(bill != null ? 'Open Billing' : 'Generate Bill'),
                                   ),
                                 ),
                                 if (canCloseOrder) ...[

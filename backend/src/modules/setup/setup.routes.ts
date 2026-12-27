@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { AppConfig } from '../../config/env.js';
+import { detectLanIpv4, type AppConfig } from '../../config/env.js';
 import type { SqliteDb } from '../../db/connection.js';
 import { checkDatabaseIntegrity, withTransaction } from '../../db/connection.js';
 import { BadRequestError, ConflictError } from '../../common/errors.js';
@@ -79,7 +79,7 @@ export function registerSetupRoutes(
       status: integrity.ok ? 'healthy' : 'degraded',
       setupRequired: branchCountRow.cnt === 0,
       branchCount: branchCountRow.cnt,
-      lanHost: config.lanIp ?? '127.0.0.1',
+      lanHost: detectLanIpv4() ?? config.lanIp ?? '127.0.0.1',
       lanPort: config.PORT,
       version: config.APP_VERSION,
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
@@ -92,7 +92,7 @@ export function registerSetupRoutes(
     const branches = db
       .prepare(
         `SELECT b.*, bs.restaurant_name, bs.floor_code, bs.paper_width_mm, bs.business_day_start,
-                bs.default_tax_rate, bs.tax_inclusive, bs.bill_number_prefix, bs.bill_number_period
+                bs.default_tax_rate, bs.gst_enabled, bs.tax_inclusive, bs.bill_number_prefix, bs.bill_number_period
          FROM branches b
          LEFT JOIN branch_settings bs ON bs.branch_id = b.id
          WHERE b.deleted_at IS NULL
@@ -147,7 +147,7 @@ export function registerSetupRoutes(
         body.address ?? null,
         body.phone ?? null,
         body.gstin ?? null,
-        config.lanIp ?? '127.0.0.1',
+        detectLanIpv4() ?? config.lanIp ?? '127.0.0.1',
         config.PORT,
         body.opensAt,
         body.closesAt,

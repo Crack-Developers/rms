@@ -7,6 +7,8 @@ import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../staff_payments/staff_payment_config_widget.dart';
+import '../staff_payments/staff_payment_repository.dart';
 import 'pos_dialogs.dart';
 
 class PosScreen extends ConsumerStatefulWidget {
@@ -212,85 +214,159 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     final descCtrl = TextEditingController();
     final tablesCtrl = TextEditingController(text: '4');
     final seatsCtrl = TextEditingController(text: '4');
+    final payCtrl = StaffPaymentFormController();
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Add Section'),
-        content: SizedBox(
-          width: 400,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: nameCtrl, autofocus: true, decoration: const InputDecoration(labelText: 'Section name *')),
-              const SizedBox(height: 10),
-              TextField(controller: descCtrl, decoration: const InputDecoration(labelText: 'Description (optional)')),
-              const SizedBox(height: 10),
-              Row(
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: const Text('Create Section'),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Expanded(child: TextField(controller: tablesCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Initial tables'))),
-                  const SizedBox(width: 10),
-                  Expanded(child: TextField(controller: seatsCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Seats each'))),
+                  TextField(controller: nameCtrl, autofocus: true, decoration: const InputDecoration(labelText: 'Section name *')),
+                  const SizedBox(height: 10),
+                  TextField(controller: descCtrl, decoration: const InputDecoration(labelText: 'Description (optional)')),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(child: TextField(controller: tablesCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Initial tables'))),
+                      const SizedBox(width: 10),
+                      Expanded(child: TextField(controller: seatsCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Seats each'))),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  StaffPaymentConfigPanel(
+                    controller: payCtrl,
+                    onChanged: () => setS(() {}),
+                  ),
                 ],
               ),
-            ],
+            ),
           ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () {
+                if (nameCtrl.text.trim().isEmpty) {
+                  showAppToast(ctx, 'Enter a section name', isError: true);
+                  return;
+                }
+                if (!payCtrl.validate()) {
+                  setS(() {});
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('Save Section'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save Section')),
-        ],
       ),
     );
     if (ok == true && nameCtrl.text.trim().isNotEmpty) {
       try {
-        await ref.read(apiClientProvider).post('/sections', data: {
+        final res = await ref.read(apiClientProvider).post('/sections', data: {
           'name': nameCtrl.text.trim(),
           'description': descCtrl.text.trim().isEmpty ? null : descCtrl.text.trim(),
           'tableCount': int.tryParse(tablesCtrl.text) ?? 0,
           'seatsPerTable': int.tryParse(seatsCtrl.text) ?? 4,
         });
+        final newSectionId = (res['section'] as Map<String, dynamic>?)?['id'] as String?;
+        if (newSectionId != null) {
+          await ref
+              .read(staffPaymentProvider.notifier)
+              .saveSectionConfig(payCtrl.buildConfig(newSectionId));
+        }
         await _loadAll(silent: true);
+        if (mounted) {
+          showAppToast(
+            context,
+            payCtrl.enabled
+                ? 'Section created with ${payCtrl.paymentType.label.toLowerCase()} config'
+                : 'Section created',
+          );
+        }
       } catch (e) {
         if (mounted) showAppToast(context, e.toString(), isError: true);
       }
     }
+    nameCtrl.dispose();
+    descCtrl.dispose();
+    tablesCtrl.dispose();
+    seatsCtrl.dispose();
+    payCtrl.dispose();
   }
 
-  Future<void> _renameSectionDialog(Map<String, dynamic> sec) async {
+  Future<void> _editSectionDialog(Map<String, dynamic> sec) async {
+    final secId = sec['id'] as String;
     final nameCtrl = TextEditingController(text: sec['name'] as String);
     final descCtrl = TextEditingController(text: (sec['description'] as String?) ?? '');
+    final existingCfg = ref.read(staffPaymentProvider).sectionConfigs[secId];
+    final payCtrl = StaffPaymentFormController(initial: existingCfg);
     final ok = await showDialog<bool>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename Section'),
-        content: SizedBox(
-          width: 380,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: nameCtrl, autofocus: true, decoration: const InputDecoration(labelText: 'Section name *')),
-              const SizedBox(height: 10),
-              TextField(controller: descCtrl, decoration: const InputDecoration(labelText: 'Description (optional)')),
-            ],
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: const Text('Edit Section'),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(controller: nameCtrl, autofocus: true, decoration: const InputDecoration(labelText: 'Section name *')),
+                  const SizedBox(height: 10),
+                  TextField(controller: descCtrl, decoration: const InputDecoration(labelText: 'Description (optional)')),
+                  const SizedBox(height: 14),
+                  StaffPaymentConfigPanel(
+                    controller: payCtrl,
+                    onChanged: () => setS(() {}),
+                  ),
+                ],
+              ),
+            ),
           ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+            ElevatedButton(
+              onPressed: () {
+                if (nameCtrl.text.trim().isEmpty) {
+                  showAppToast(ctx, 'Enter a section name', isError: true);
+                  return;
+                }
+                if (!payCtrl.validate()) {
+                  setS(() {});
+                  return;
+                }
+                Navigator.pop(ctx, true);
+              },
+              child: const Text('Save Changes'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-          ElevatedButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Save')),
-        ],
       ),
     );
     if (ok == true && nameCtrl.text.trim().isNotEmpty) {
       try {
-        await ref.read(apiClientProvider).patch('/sections/${sec['id']}', data: {
+        await ref.read(apiClientProvider).patch('/sections/$secId', data: {
           'name': nameCtrl.text.trim(),
           'description': descCtrl.text.trim().isEmpty ? null : descCtrl.text.trim(),
         });
+        await ref
+            .read(staffPaymentProvider.notifier)
+            .saveSectionConfig(payCtrl.buildConfig(secId));
         await _loadAll(silent: true);
+        if (mounted) showAppToast(context, 'Section and payment configuration saved');
       } catch (e) {
         if (mounted) showAppToast(context, e.toString(), isError: true);
       }
     }
+    nameCtrl.dispose();
+    descCtrl.dispose();
+    payCtrl.dispose();
   }
 
   Future<void> _reorderSection(int idx, int delta) async {
@@ -485,6 +561,7 @@ class _PosScreenState extends ConsumerState<PosScreen> {
   @override
   Widget build(BuildContext context) {
     final session = ref.watch(sessionProvider);
+    final staffPayments = ref.watch(staffPaymentProvider);
     final api = ref.read(apiClientProvider);
 
     final counts = {
@@ -506,8 +583,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
       return true;
     }).toList();
 
-    final nonDineInActive = _activeOrders.where((o) => o['table_id'] == null).toList();
-
     return Column(
       children: [
         // Horizontal Toolbar
@@ -522,8 +597,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                   style: const TextStyle(color: Colors.white, fontSize: 14),
                   decoration: InputDecoration(
                     hintText: 'Find a table — number or section',
-                    hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.55), fontSize: 13.5),
-                    prefixIcon: Icon(Icons.search, color: Colors.white.withValues(alpha: 0.65), size: 20),
+                    hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.72), fontSize: 13.5),
+                    prefixIcon: Icon(Icons.search, color: Colors.white.withValues(alpha: 0.8), size: 20),
                     filled: true,
                     fillColor: AppColors.navyDark,
                     border: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide.none),
@@ -575,30 +650,9 @@ class _PosScreenState extends ConsumerState<PosScreen> {
               const SizedBox(width: 8),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
                   foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.2)),
-                ),
-                onPressed: () async {
-                  final created = await showSeatGuestsModal(
-                    context,
-                    api: api,
-                    waiters: _waiters,
-                    isDeskOrAdmin: session.isDeskOrAdmin,
-                    serviceType: 'TAKEAWAY',
-                  );
-                  if (created != null && mounted) {
-                    await _loadAll(silent: true);
-                    if (mounted) context.go('/pos/order/${created['id']}');
-                  }
-                },
-                icon: const Icon(Icons.takeout_dining_outlined, size: 17),
-                label: const Text('Takeaway'),
-              ),
-              const SizedBox(width: 6),
-              OutlinedButton.icon(
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.2)),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.45), width: 1.2),
                 ),
                 onPressed: () => showReservationsDialog(
                   context,
@@ -612,14 +666,21 @@ class _PosScreenState extends ConsumerState<PosScreen> {
               const SizedBox(width: 6),
               OutlinedButton.icon(
                 style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
                   foregroundColor: Colors.white,
-                  side: BorderSide(color: Colors.white.withValues(alpha: 0.2)),
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.45), width: 1.2),
                 ),
                 onPressed: _mergeOrdersDialog,
                 icon: const Icon(Icons.merge_type_rounded, size: 17),
                 label: const Text('Merge'),
               ),
               const SizedBox(width: 6),
+              if (session.isDeskOrAdmin)
+                IconButton(
+                  tooltip: 'Staff Earnings Report',
+                  onPressed: () => context.go('/reports?tab=staff'),
+                  icon: const Icon(Icons.payments_outlined, color: Colors.white70),
+                ),
               IconButton(
                 tooltip: 'Order History & Audit Log',
                 onPressed: () => showOrderHistoryDialog(context, api: api),
@@ -656,47 +717,6 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                   : ListView(
                       padding: const EdgeInsets.all(24),
                       children: [
-                        if (nonDineInActive.isNotEmpty) ...[
-                          const Text(
-                            'ACTIVE TAKEAWAY / DELIVERY ORDERS',
-                            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: AppColors.textSecondary, letterSpacing: 1.0),
-                          ),
-                          const SizedBox(height: 10),
-                          Wrap(
-                            spacing: 14,
-                            runSpacing: 14,
-                            children: nonDineInActive.map((o) {
-                              return InkWell(
-                                borderRadius: BorderRadius.circular(14),
-                                onTap: () => context.go('/pos/order/${o['id']}'),
-                                child: Container(
-                                  width: 255,
-                                  padding: const EdgeInsets.all(16),
-                                  decoration: BoxDecoration(
-                                    color: AppColors.surface,
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(color: AppColors.gold.withValues(alpha: 0.5)),
-                                  ),
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        '${o['service_type']} · ${o['order_number']}',
-                                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
-                                      ),
-                                      const SizedBox(height: 4),
-                                      Text(
-                                        '${o['status']} · ${formatPaise(o['grand_total'])}',
-                                        style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            }).toList(),
-                          ),
-                          const SizedBox(height: 22),
-                        ],
                         if (_sections.isEmpty)
                           EmptyStateView(
                             icon: Icons.table_restaurant_outlined,
@@ -759,9 +779,17 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                                       ),
                                       if (session.isDeskOrAdmin) ...[
                                         const SizedBox(width: 8),
+                                        SectionPaymentSummaryBadge(
+                                          config: staffPayments.sectionConfigs[secMap['id'] as String],
+                                          overrideCount: staffPayments.overrides
+                                              .where((o) => o.sectionId == secMap['id'])
+                                              .length,
+                                          onTap: () => _editSectionDialog(secMap),
+                                        ),
+                                        const SizedBox(width: 4),
                                         IconButton(
-                                          tooltip: 'Rename section',
-                                          onPressed: () => _renameSectionDialog(secMap),
+                                          tooltip: 'Edit section & payment config',
+                                          onPressed: () => _editSectionDialog(secMap),
                                           icon: const Icon(Icons.edit_outlined, size: 16, color: AppColors.textSecondary),
                                         ),
                                         TextButton.icon(
@@ -781,6 +809,9 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                                             if (ok) {
                                               try {
                                                 await api.delete('/sections/${secMap['id']}');
+                                                await ref
+                                                    .read(staffPaymentProvider.notifier)
+                                                    .deleteSectionConfig(secMap['id'] as String);
                                                 await _loadAll(silent: true);
                                               } catch (e) {
                                                 if (mounted) showAppToast(context, e.toString(), isError: true);

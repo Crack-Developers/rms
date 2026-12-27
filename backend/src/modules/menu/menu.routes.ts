@@ -10,6 +10,7 @@ import { rupeesToPaise } from '../../common/money.js';
 import { nowIso } from '../../common/time.js';
 import { createAuthMiddleware, resolveBranchId } from '../../middleware/auth.js';
 import type { RealtimeHub } from '../../realtime/socket.js';
+import { formatQty, roundQty } from '../stock/stock.service.js';
 
 const PortionInputSchema = z.object({
   name: z.string().trim().min(1).max(60),
@@ -17,6 +18,20 @@ const PortionInputSchema = z.object({
   isDefault: z.boolean().default(false),
   isAvailable: z.boolean().default(true),
   displayOrder: z.coerce.number().int().min(0).optional(),
+  serveMl: z.coerce.number().int().positive().max(20000).optional().nullable(),
+  deductionQty: z.coerce.number().finite().positive().max(1000).optional().nullable(),
+});
+
+const BottleStockCreateSchema = z.object({
+  enabled: z.boolean().default(false),
+  name: z.string().trim().min(1).max(120).optional(),
+  trackingMode: z.enum(['UNIT', 'ML']).default('UNIT'),
+  bottleSizeMl: z.coerce.number().int().positive().max(20000).optional().nullable(),
+  unit: z.string().trim().min(1).max(40).optional(),
+  initialQuantity: z.coerce.number().finite().min(0).default(0),
+  inputUnit: z.enum(['DEFAULT', 'BOTTLES']).default('DEFAULT'),
+  lowStockThreshold: z.coerce.number().finite().min(0).optional().nullable(),
+  notes: z.string().trim().max(300).optional().nullable(),
 });
 
 interface ParsedCsvRow {
@@ -28,6 +43,8 @@ interface ParsedCsvRow {
   pricePaise: number;
   taxRate: number;
   core: number | null;
+  bottleSizeMl: number | null;
+  serveMl: number | null;
   isAvailable: boolean;
 }
 
@@ -88,18 +105,20 @@ function validateMenuCsv(csvText: string): {
   const col = (names: string[]) => headers.findIndex((h) => names.includes(h));
 
   const idxCat = col(['category', 'categoryname']);
-  const idxDish = col(['dish', 'dishname', 'name', 'item']);
+  const idxDish = col(['dish', 'dishname', 'name', 'item', 'bottle', 'bottlename', 'brand', 'drink']);
   const idxDesc = col(['description', 'desc']);
   const idxPortion = col(['portion', 'portionname', 'variant']);
   const idxPrice = col(['price', 'priceinr', 'rate']);
   const idxTax = col(['tax', 'taxrate', 'gst']);
   const idxCore = col(['core', 'baseqty']);
+  const idxBottleSize = col(['bottlesizeml', 'bottlesize', 'sizeml', 'size', 'volume']);
+  const idxServeMl = col(['serveml', 'pegml', 'pourml', 'ml']);
   const idxAvail = col(['available', 'isavailable', 'instock']);
 
   if (idxCat === -1 || idxDish === -1 || idxPrice === -1) {
     return {
       validRows: [],
-      errors: [{ rowNumber: 1, message: 'Required headers: category, dish, price (optional: portion, tax_rate, core, description, available)' }],
+      errors: [{ rowNumber: 1, message: 'Required headers: category, dish (or bottle), price (optional: portion, bottle_size_ml, serve_ml, tax_rate, core, description, available)' }],
     };
   }
 
@@ -115,6 +134,8 @@ function validateMenuCsv(csvText: string): {
     const portionName = (idxPortion !== -1 ? r[idxPortion]?.trim() : '') || 'Regular';
     const taxStr = idxTax !== -1 ? r[idxTax]?.trim() : '';
     const coreStr = idxCore !== -1 ? r[idxCore]?.trim() : '';
+    const bottleSizeStr = idxBottleSize !== -1 ? r[idxBottleSize]?.trim() : '';
+    const serveMlStr = idxServeMl !== -1 ? r[idxServeMl]?.trim() : '';
     const availStr = idxAvail !== -1 ? r[idxAvail]?.trim().toLowerCase() : 'true';
     const description = idxDesc !== -1 && r[idxDesc] ? r[idxDesc].trim() : null;
 
@@ -123,7 +144,7 @@ function validateMenuCsv(csvText: string): {
       continue;
     }
     if (!dishName) {
-      errors.push({ rowNumber, message: 'Missing dish name' });
+      errors.push({ rowNumber, message: 'Missing item name' });
       continue;
     }
     const priceNum = Number(priceStr);
@@ -141,6 +162,16 @@ function validateMenuCsv(csvText: string): {
       errors.push({ rowNumber, message: `Invalid core "${coreStr}"` });
       continue;
     }
+    const bottleSizeMl = bottleSizeStr ? Math.round(Number(bottleSizeStr.replace(/[^0-9.]/g, ''))) : null;
+    if (bottleSizeMl !== null && (Number.isNaN(bottleSizeMl) || bottleSizeMl <= 0)) {
+      errors.push({ rowNumber, message: `Invalid bottle_size_ml "${bottleSizeStr}"` });
+      continue;
+    }
+    const serveMl = serveMlStr ? Math.round(Number(serveMlStr.replace(/[^0-9.]/g, ''))) : null;
+    if (serveMl !== null && (Number.isNaN(serveMl) || serveMl <= 0)) {
+      errors.push({ rowNumber, message: `Invalid serve_ml "${serveMlStr}"` });
+      continue;
+    }
 
     validRows.push({
       rowNumber,
@@ -151,6 +182,8 @@ function validateMenuCsv(csvText: string): {
       pricePaise: rupeesToPaise(priceNum),
       taxRate,
       core,
+      bottleSizeMl,
+      serveMl,
       isAvailable: !['false', '0', 'no', 'n'].includes(availStr),
     });
   }
@@ -173,15 +206,19 @@ export function registerMenuRoutes(
   // --- CATEGORIES ---
   app.get('/categories', { preHandler: requireAuth }, async (request) => {
     const branchId = resolveBranchId(db, request.actor);
+    const query = z
+      .object({ itemType: z.enum(['FOOD', 'BOTTLE']).optional() })
+      .parse(request.query);
     const categories = db
       .prepare(
         `SELECT c.*,
                 (SELECT COUNT(*) FROM dishes d WHERE d.category_id = c.id AND d.deleted_at IS NULL) as dish_count
          FROM categories c
          WHERE c.branch_id = ? AND c.deleted_at IS NULL
+           AND (? IS NULL OR c.item_type = ?)
          ORDER BY c.display_order ASC, c.created_at ASC`
       )
-      .all(branchId);
+      .all(branchId, query.itemType ?? null, query.itemType ?? null);
     return { categories };
   });
 
@@ -190,6 +227,7 @@ export function registerMenuRoutes(
     const body = z
       .object({
         name: z.string().trim().min(1).max(60),
+        itemType: z.enum(['FOOD', 'BOTTLE']).default('FOOD'),
         isActive: z.boolean().default(true),
       })
       .parse(request.body);
@@ -207,8 +245,8 @@ export function registerMenuRoutes(
 
     const category = withTransaction(db, () => {
       db.prepare(
-        'INSERT INTO categories (id, branch_id, name, display_order, is_active, created_at, updated_at, sync_version) VALUES (?, ?, ?, ?, ?, ?, ?, 1)'
-      ).run(id, branchId, body.name, maxOrder + 1, body.isActive ? 1 : 0, ts, ts);
+        'INSERT INTO categories (id, branch_id, name, item_type, display_order, is_active, created_at, updated_at, sync_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)'
+      ).run(id, branchId, body.name, body.itemType, maxOrder + 1, body.isActive ? 1 : 0, ts, ts);
       bumpMenuVersion(branchId, ts);
       const row = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
       enqueueSync(db, 'categories', id, 'INSERT', row);
@@ -225,6 +263,7 @@ export function registerMenuRoutes(
     const body = z
       .object({
         name: z.string().trim().min(1).max(60).optional(),
+        itemType: z.enum(['FOOD', 'BOTTLE']).optional(),
         isActive: z.boolean().optional(),
       })
       .parse(request.body);
@@ -244,8 +283,14 @@ export function registerMenuRoutes(
     const ts = nowIso();
     const category = withTransaction(db, () => {
       db.prepare(
-        'UPDATE categories SET name = ?, is_active = ?, updated_at = ?, sync_version = sync_version + 1 WHERE id = ?'
-      ).run(body.name ?? existing.name, body.isActive !== undefined ? (body.isActive ? 1 : 0) : existing.is_active, ts, id);
+        'UPDATE categories SET name = ?, item_type = ?, is_active = ?, updated_at = ?, sync_version = sync_version + 1 WHERE id = ?'
+      ).run(
+        body.name ?? existing.name,
+        body.itemType ?? existing.item_type ?? 'FOOD',
+        body.isActive !== undefined ? (body.isActive ? 1 : 0) : existing.is_active,
+        ts,
+        id
+      );
       bumpMenuVersion(branchId, ts);
       const row = db.prepare('SELECT * FROM categories WHERE id = ?').get(id);
       enqueueSync(db, 'categories', id, 'UPDATE', row);
@@ -294,7 +339,16 @@ export function registerMenuRoutes(
     const portions = db
       .prepare('SELECT * FROM dish_portions WHERE dish_id = ? AND deleted_at IS NULL ORDER BY display_order ASC, created_at ASC')
       .all(dishId);
-    return { ...dish, portions };
+    const bottleStock = db
+      .prepare(
+        `SELECT id, name, tracking_mode, bottle_size_ml, unit, quantity, low_stock_threshold, dish_portion_id
+         FROM bottle_stock_items
+         WHERE branch_id = ? AND dish_id = ? AND deleted_at IS NULL
+         ORDER BY CASE WHEN dish_portion_id IS NULL THEN 0 ELSE 1 END, created_at ASC
+         LIMIT 1`
+      )
+      .get(branchId, dishId) as Record<string, unknown> | undefined;
+    return { ...dish, portions, bottle_stock: bottleStock ?? null };
   }
 
   app.get('/dishes', { preHandler: requireAuth }, async (request) => {
@@ -302,6 +356,7 @@ export function registerMenuRoutes(
     const query = z
       .object({
         categoryId: z.string().uuid().optional(),
+        itemType: z.enum(['FOOD', 'BOTTLE']).optional(),
         search: z.string().optional(),
         onlyAvailable: z.enum(['true', 'false']).optional(),
       })
@@ -317,13 +372,23 @@ export function registerMenuRoutes(
          JOIN categories c ON c.id = d.category_id
          WHERE d.branch_id = ? AND d.deleted_at IS NULL AND c.deleted_at IS NULL
            AND (? IS NULL OR d.category_id = ?)
+           AND (? IS NULL OR d.item_type = ?)
            AND (? IS NULL OR d.name LIKE ? OR COALESCE(d.description, '') LIKE ?)
            AND (? IS NULL OR d.is_available = ?)
          ORDER BY c.display_order ASC, d.display_order ASC, d.name ASC`
       )
-      .all(branchId, query.categoryId ?? null, query.categoryId ?? null, searchLike, searchLike, searchLike, onlyAvail, onlyAvail) as Array<
-      Record<string, unknown>
-    >;
+      .all(
+        branchId,
+        query.categoryId ?? null,
+        query.categoryId ?? null,
+        query.itemType ?? null,
+        query.itemType ?? null,
+        searchLike,
+        searchLike,
+        searchLike,
+        onlyAvail,
+        onlyAvail
+      ) as Array<Record<string, unknown>>;
 
     const portions = db
       .prepare(
@@ -334,6 +399,15 @@ export function registerMenuRoutes(
       )
       .all(branchId) as Array<Record<string, unknown>>;
 
+    const bottleStocks = db
+      .prepare(
+        `SELECT id, dish_id, dish_portion_id, name, tracking_mode, bottle_size_ml, unit, quantity, low_stock_threshold
+         FROM bottle_stock_items
+         WHERE branch_id = ? AND dish_id IS NOT NULL AND deleted_at IS NULL
+         ORDER BY CASE WHEN dish_portion_id IS NULL THEN 0 ELSE 1 END, created_at ASC`
+      )
+      .all(branchId) as Array<Record<string, unknown>>;
+
     const byDish = new Map<string, Array<Record<string, unknown>>>();
     for (const p of portions) {
       const list = byDish.get(p.dish_id as string) ?? [];
@@ -341,10 +415,34 @@ export function registerMenuRoutes(
       byDish.set(p.dish_id as string, list);
     }
 
+    const bottleStockByDish = new Map<string, Record<string, unknown>>();
+    for (const bs of bottleStocks) {
+      const key = bs.dish_id as string;
+      if (!bottleStockByDish.has(key)) {
+        const trackingMode = (bs.tracking_mode as string) ?? 'UNIT';
+        const bottleSizeMl = (bs.bottle_size_ml as number | null) ?? null;
+        const qty = roundQty((bs.quantity as number) ?? 0);
+        const threshold = bs.low_stock_threshold != null ? roundQty(bs.low_stock_threshold as number) : null;
+        const equivalentBottles =
+          trackingMode === 'ML' && bottleSizeMl && bottleSizeMl > 0
+            ? roundQty(qty / bottleSizeMl)
+            : trackingMode === 'UNIT'
+              ? qty
+              : null;
+        bottleStockByDish.set(key, {
+          ...bs,
+          equivalent_bottles: equivalentBottles,
+          is_out_of_stock: qty <= 0,
+          is_low_stock: qty > 0 && threshold !== null && qty <= threshold,
+        });
+      }
+    }
+
     return {
       dishes: dishes.map((d) => ({
         ...d,
         portions: byDish.get(d.id as string) ?? [],
+        bottle_stock: bottleStockByDish.get(d.id as string) ?? null,
       })),
     };
   });
@@ -366,7 +464,10 @@ export function registerMenuRoutes(
         taxRate: z.coerce.number().min(0).max(50).optional(),
         kotPrinterId: z.string().uuid().optional().nullable(),
         isAvailable: z.boolean().default(true),
+        itemType: z.enum(['FOOD', 'BOTTLE']).default('FOOD'),
+        bottleSizeMl: z.coerce.number().int().positive().max(20000).optional().nullable(),
         portions: z.array(PortionInputSchema).min(1, 'At least one portion is required'),
+        bottleStock: BottleStockCreateSchema.optional(),
       })
       .parse(request.body);
 
@@ -378,6 +479,7 @@ export function registerMenuRoutes(
     };
     const dishId = randomUUID();
     const ts = nowIso();
+    let createdBottleStock = false;
 
     const dish = withTransaction(db, () => {
       const maxOrder = (
@@ -386,10 +488,14 @@ export function registerMenuRoutes(
         }
       ).m;
 
+      const resolvedItemType = body.bottleStock?.enabled ? 'BOTTLE' : body.itemType;
+      const resolvedBottleSizeMl =
+        body.bottleSizeMl ?? body.bottleStock?.bottleSizeMl ?? null;
+
       db.prepare(
         `INSERT INTO dishes
-          (id, branch_id, category_id, name, description, core, tax_rate, kot_printer_id, is_available, source, display_order, created_at, updated_at, sync_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'MANUAL', ?, ?, ?, 1)`
+          (id, branch_id, category_id, name, description, core, tax_rate, kot_printer_id, is_available, item_type, bottle_size_ml, source, display_order, created_at, updated_at, sync_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'MANUAL', ?, ?, ?, 1)`
       ).run(
         dishId,
         branchId,
@@ -400,6 +506,8 @@ export function registerMenuRoutes(
         body.taxRate ?? settings?.default_tax_rate ?? 5.0,
         body.kotPrinterId ?? null,
         body.isAvailable ? 1 : 0,
+        resolvedItemType,
+        resolvedBottleSizeMl,
         maxOrder + 1,
         ts,
         ts
@@ -412,10 +520,103 @@ export function registerMenuRoutes(
         const pid = randomUUID();
         db.prepare(
           `INSERT INTO dish_portions
-            (id, dish_id, name, price, is_default, display_order, is_available, created_at, updated_at, sync_version)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-        ).run(pid, dishId, p.name, p.price, isDef ? 1 : 0, p.displayOrder ?? idx, p.isAvailable ? 1 : 0, ts, ts);
+            (id, dish_id, name, price, is_default, display_order, is_available, serve_ml, deduction_qty, created_at, updated_at, sync_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        ).run(
+          pid,
+          dishId,
+          p.name,
+          p.price,
+          isDef ? 1 : 0,
+          p.displayOrder ?? idx,
+          p.isAvailable ? 1 : 0,
+          p.serveMl ?? null,
+          p.deductionQty ?? null,
+          ts,
+          ts
+        );
       });
+
+      if (body.bottleStock?.enabled) {
+        const bs = body.bottleStock;
+        const stockName = bs.name?.trim() || body.name;
+        const dupStock = db
+          .prepare('SELECT id FROM bottle_stock_items WHERE branch_id = ? AND lower(name) = lower(?) AND deleted_at IS NULL')
+          .get(branchId, stockName);
+        if (dupStock) {
+          throw new ConflictError(`Bottle stock item "${stockName}" already exists in this branch`);
+        }
+
+        const effectiveSizeMl = bs.bottleSizeMl ?? resolvedBottleSizeMl ?? null;
+        if (bs.trackingMode === 'ML' && bs.inputUnit === 'BOTTLES' && (!effectiveSizeMl || effectiveSizeMl <= 0)) {
+          throw new BadRequestError('Bottle size (ml) is required when entering initial stock in bottles for ML tracking');
+        }
+
+        const effectiveUnit = bs.unit?.trim() || (bs.trackingMode === 'ML' ? 'ml' : 'bottles');
+        const initialQty =
+          bs.trackingMode === 'ML' && bs.inputUnit === 'BOTTLES' && effectiveSizeMl
+            ? roundQty(bs.initialQuantity * effectiveSizeMl)
+            : roundQty(bs.initialQuantity);
+        const threshold = bs.lowStockThreshold != null ? roundQty(bs.lowStockThreshold) : null;
+        const stockId = randomUUID();
+
+        db.prepare(
+          `INSERT INTO bottle_stock_items
+            (id, branch_id, dish_id, dish_portion_id, name, tracking_mode, bottle_size_ml, unit, quantity, low_stock_threshold, notes, created_by, updated_by, created_at, updated_at, sync_version)
+           VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+        ).run(
+          stockId,
+          branchId,
+          dishId,
+          stockName,
+          bs.trackingMode,
+          effectiveSizeMl,
+          effectiveUnit,
+          initialQty,
+          threshold,
+          bs.notes ?? null,
+          request.actor!.userId,
+          request.actor!.userId,
+          ts,
+          ts
+        );
+
+        const initReason =
+          bs.notes ??
+          (bs.trackingMode === 'ML' && bs.inputUnit === 'BOTTLES' && effectiveSizeMl
+            ? `Created with menu item (${formatQty(bs.initialQuantity)} × ${effectiveSizeMl} ml = ${formatQty(initialQty)} ${effectiveUnit})`
+            : 'Created with bottle menu item');
+
+        db.prepare(
+          `INSERT INTO stock_movements
+            (id, branch_id, stock_type, item_id, item_name, unit, movement_type, delta, previous_quantity, new_quantity,
+             reason, performed_by, performed_by_name, created_at, sync_version)
+           VALUES (?, ?, 'BOTTLE', ?, ?, ?, 'INITIAL', ?, 0, ?, ?, ?, ?, ?, 1)`
+        ).run(
+          randomUUID(),
+          branchId,
+          stockId,
+          stockName,
+          effectiveUnit,
+          initialQty,
+          initialQty,
+          initReason,
+          request.actor!.userId,
+          request.actor!.fullName,
+          ts
+        );
+
+        recordAudit(db, {
+          branchId,
+          userId: request.actor!.userId,
+          action: 'BOTTLE_STOCK_CREATED',
+          entityType: 'bottle_stock_items',
+          entityId: stockId,
+          after: { name: stockName, dishId, trackingMode: bs.trackingMode, bottleSizeMl: effectiveSizeMl, unit: effectiveUnit, quantity: initialQty },
+          ipAddress: request.ip,
+        });
+        createdBottleStock = true;
+      }
 
       bumpMenuVersion(branchId, ts);
       const full = loadDishWithPortions(dishId, branchId);
@@ -424,6 +625,9 @@ export function registerMenuRoutes(
     });
 
     realtime.emitBranch(branchId, 'menu:changed', { type: 'DISH_CREATED', dishId });
+    if (createdBottleStock) {
+      realtime.emitBranch(branchId, 'inventory:changed', { branchId, stockType: 'BOTTLE' });
+    }
     return reply.status(201).send({ dish });
   });
 
@@ -439,6 +643,8 @@ export function registerMenuRoutes(
         taxRate: z.coerce.number().min(0).max(50).optional(),
         kotPrinterId: z.string().uuid().optional().nullable(),
         isAvailable: z.boolean().optional(),
+        itemType: z.enum(['FOOD', 'BOTTLE']).optional(),
+        bottleSizeMl: z.coerce.number().int().positive().max(20000).optional().nullable(),
       })
       .parse(request.body);
 
@@ -451,7 +657,7 @@ export function registerMenuRoutes(
     const dish = withTransaction(db, () => {
       db.prepare(
         `UPDATE dishes
-         SET category_id = ?, name = ?, description = ?, core = ?, tax_rate = ?, kot_printer_id = ?, is_available = ?, updated_at = ?, sync_version = sync_version + 1
+         SET category_id = ?, name = ?, description = ?, core = ?, tax_rate = ?, kot_printer_id = ?, is_available = ?, item_type = ?, bottle_size_ml = ?, updated_at = ?, sync_version = sync_version + 1
          WHERE id = ?`
       ).run(
         body.categoryId ?? existing.category_id,
@@ -461,6 +667,8 @@ export function registerMenuRoutes(
         body.taxRate ?? existing.tax_rate,
         body.kotPrinterId !== undefined ? body.kotPrinterId : existing.kot_printer_id,
         body.isAvailable !== undefined ? (body.isAvailable ? 1 : 0) : existing.is_available,
+        body.itemType ?? existing.item_type ?? 'FOOD',
+        body.bottleSizeMl !== undefined ? body.bottleSizeMl : existing.bottle_size_ml ?? null,
         ts,
         id
       );
@@ -534,9 +742,21 @@ export function registerMenuRoutes(
         }
       ).m;
       db.prepare(
-        `INSERT INTO dish_portions (id, dish_id, name, price, is_default, display_order, is_available, created_at, updated_at, sync_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
-      ).run(pid, dishId, body.name, body.price, body.isDefault ? 1 : 0, body.displayOrder ?? maxOrder + 1, body.isAvailable ? 1 : 0, ts, ts);
+        `INSERT INTO dish_portions (id, dish_id, name, price, is_default, display_order, is_available, serve_ml, deduction_qty, created_at, updated_at, sync_version)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`
+      ).run(
+        pid,
+        dishId,
+        body.name,
+        body.price,
+        body.isDefault ? 1 : 0,
+        body.displayOrder ?? maxOrder + 1,
+        body.isAvailable ? 1 : 0,
+        body.serveMl ?? null,
+        body.deductionQty ?? null,
+        ts,
+        ts
+      );
       bumpMenuVersion(branchId, ts);
       return db.prepare('SELECT * FROM dish_portions WHERE id = ?').get(pid);
     });
@@ -570,7 +790,7 @@ export function registerMenuRoutes(
       }
       db.prepare(
         `UPDATE dish_portions
-         SET name = ?, price = ?, is_default = ?, display_order = ?, is_available = ?, updated_at = ?, sync_version = sync_version + 1
+         SET name = ?, price = ?, is_default = ?, display_order = ?, is_available = ?, serve_ml = ?, deduction_qty = ?, updated_at = ?, sync_version = sync_version + 1
          WHERE id = ?`
       ).run(
         body.name ?? existing.name,
@@ -578,6 +798,8 @@ export function registerMenuRoutes(
         body.isDefault !== undefined ? (body.isDefault ? 1 : 0) : existing.is_default,
         body.displayOrder ?? existing.display_order,
         body.isAvailable !== undefined ? (body.isAvailable ? 1 : 0) : existing.is_available,
+        body.serveMl !== undefined ? body.serveMl : existing.serve_ml ?? null,
+        body.deductionQty !== undefined ? body.deductionQty : existing.deduction_qty ?? null,
         ts,
         id
       );
@@ -636,7 +858,20 @@ export function registerMenuRoutes(
     return { ok: true };
   });
 
-  app.get('/menu/import/template', { preHandler: requireAuth }, async (_request, reply) => {
+  app.get('/menu/import/template', { preHandler: requireAuth }, async (request, reply) => {
+    const query = z.object({ itemType: z.enum(['FOOD', 'BOTTLE']).default('FOOD') }).parse(request.query);
+    if (query.itemType === 'BOTTLE') {
+      const csv = [
+        'category,bottle,portion,price,bottle_size_ml,serve_ml,tax_rate,description,available',
+        'Whisky,Black Label,30ml Peg,250.00,750,30,5,Blended Scotch whisky,true',
+        'Whisky,Black Label,60ml Peg,450.00,750,60,5,,true',
+        'Whisky,Black Label,Full Bottle (750ml),3800.00,750,750,5,,true',
+        'Beer,Kingfisher Strong,Full Bottle (650ml),220.00,650,650,5,Chilled pint,true',
+      ].join('\n');
+      reply.header('Content-Type', 'text/csv; charset=utf-8');
+      reply.header('Content-Disposition', 'attachment; filename="campbee-bottle-template.csv"');
+      return csv;
+    }
     const csv = [
       'category,dish,portion,price,tax_rate,core,description,available',
       'Chicken Mandi,Al-Faham/BBQ Mandi,1 Person,300.00,5,0.25,Charcoal grilled chicken with mandi rice,true',
@@ -649,7 +884,12 @@ export function registerMenuRoutes(
   });
 
   app.post('/menu/import/preview', { preHandler: [requireAuth, requireRole('ADMIN', 'RECEPTIONIST')] }, async (request) => {
-    const { csvText } = z.object({ csvText: z.string().min(1) }).parse(request.body);
+    const { csvText } = z
+      .object({
+        csvText: z.string().min(1),
+        itemType: z.enum(['FOOD', 'BOTTLE']).default('FOOD'),
+      })
+      .parse(request.body);
     const parsed = validateMenuCsv(csvText);
     return {
       totalRows: parsed.validRows.length + parsed.errors.length,
@@ -662,7 +902,12 @@ export function registerMenuRoutes(
 
   app.post('/menu/import', { preHandler: [requireAuth, requireRole('ADMIN', 'RECEPTIONIST')] }, async (request) => {
     const branchId = resolveBranchId(db, request.actor);
-    const { csvText } = z.object({ csvText: z.string().min(1) }).parse(request.body);
+    const { csvText, itemType } = z
+      .object({
+        csvText: z.string().min(1),
+        itemType: z.enum(['FOOD', 'BOTTLE']).default('FOOD'),
+      })
+      .parse(request.body);
     const parsed = validateMenuCsv(csvText);
     if (parsed.errors.length > 0) {
       throw new BadRequestError('CSV contains validation errors; fix all invalid rows before importing', 'CSV_VALIDATION_FAILED', parsed.errors);
@@ -684,8 +929,8 @@ export function registerMenuRoutes(
             db.prepare('SELECT COALESCE(MAX(display_order), -1) as m FROM categories WHERE branch_id = ? AND deleted_at IS NULL').get(branchId) as { m: number }
           ).m;
           db.prepare(
-            'INSERT INTO categories (id, branch_id, name, display_order, is_active, created_at, updated_at, sync_version) VALUES (?, ?, ?, ?, 1, ?, ?, 1)'
-          ).run(catId, branchId, row.categoryName, maxCat + 1, ts, ts);
+            'INSERT INTO categories (id, branch_id, name, item_type, display_order, is_active, created_at, updated_at, sync_version) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 1)'
+          ).run(catId, branchId, row.categoryName, itemType, maxCat + 1, ts, ts);
           cat = { id: catId };
           categoriesCreated++;
         }
@@ -699,8 +944,8 @@ export function registerMenuRoutes(
             db.prepare('SELECT COALESCE(MAX(display_order), -1) as m FROM dishes WHERE category_id = ? AND deleted_at IS NULL').get(cat.id) as { m: number }
           ).m;
           db.prepare(
-            `INSERT INTO dishes (id, branch_id, category_id, name, description, core, tax_rate, is_available, source, display_order, created_at, updated_at, sync_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'EXCEL', ?, ?, ?, 1)`
+            `INSERT INTO dishes (id, branch_id, category_id, name, description, core, tax_rate, item_type, bottle_size_ml, is_available, source, display_order, created_at, updated_at, sync_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'EXCEL', ?, ?, ?, 1)`
           ).run(
             dishId,
             branchId,
@@ -709,6 +954,8 @@ export function registerMenuRoutes(
             row.description,
             row.core,
             row.taxRate,
+            itemType,
+            itemType === 'BOTTLE' ? row.bottleSizeMl : null,
             row.isAvailable ? 1 : 0,
             maxDish + 1,
             ts,
@@ -722,8 +969,9 @@ export function registerMenuRoutes(
           .prepare('SELECT id FROM dish_portions WHERE dish_id = ? AND LOWER(name) = LOWER(?) AND deleted_at IS NULL')
           .get(dish.id, row.portionName) as { id: string } | undefined;
         if (existingPortion) {
-          db.prepare('UPDATE dish_portions SET price = ?, updated_at = ?, sync_version = sync_version + 1 WHERE id = ?').run(
+          db.prepare('UPDATE dish_portions SET price = ?, serve_ml = COALESCE(?, serve_ml), updated_at = ?, sync_version = sync_version + 1 WHERE id = ?').run(
             row.pricePaise,
+            itemType === 'BOTTLE' ? row.serveMl : null,
             ts,
             existingPortion.id
           );
@@ -732,9 +980,19 @@ export function registerMenuRoutes(
             db.prepare('SELECT COUNT(*) as cnt FROM dish_portions WHERE dish_id = ? AND deleted_at IS NULL').get(dish.id) as { cnt: number }
           ).cnt;
           db.prepare(
-            `INSERT INTO dish_portions (id, dish_id, name, price, is_default, display_order, is_available, created_at, updated_at, sync_version)
-             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`
-          ).run(randomUUID(), dish.id, row.portionName, row.pricePaise, hasAnyPortion === 0 ? 1 : 0, hasAnyPortion, ts, ts);
+            `INSERT INTO dish_portions (id, dish_id, name, price, serve_ml, is_default, display_order, is_available, created_at, updated_at, sync_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1)`
+          ).run(
+            randomUUID(),
+            dish.id,
+            row.portionName,
+            row.pricePaise,
+            itemType === 'BOTTLE' ? row.serveMl : null,
+            hasAnyPortion === 0 ? 1 : 0,
+            hasAnyPortion,
+            ts,
+            ts
+          );
         }
         portionsUpserted++;
       }

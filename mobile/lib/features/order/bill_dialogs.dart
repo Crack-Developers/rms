@@ -113,6 +113,10 @@ class _ReasonSheetState extends State<_ReasonSheet> {
             const SizedBox(height: 12),
             TextField(
               controller: _reasonCtrl,
+              autofocus: true,
+              onChanged: (_) {
+                if (_err != null) setState(() => _err = null);
+              },
               decoration: InputDecoration(
                 labelText: 'Reason (required)',
                 hintText: 'Guest changed mind, spilled, wrong dish...',
@@ -138,8 +142,10 @@ class _ReasonSheetState extends State<_ReasonSheet> {
                   ),
                   onPressed: () {
                     final r = _reasonCtrl.text.trim();
-                    if (widget.requireReason && r.isEmpty) {
-                      setState(() => _err = 'Enter why this fired item is cancelled.');
+                    if (widget.requireReason && r.length < 2) {
+                      setState(
+                        () => _err = 'Enter a reason (at least 2 characters).',
+                      );
                       return;
                     }
                     Navigator.pop(
@@ -201,8 +207,15 @@ class _CancelOrderSheet extends ConsumerStatefulWidget {
 
 class _CancelOrderSheetState extends ConsumerState<_CancelOrderSheet> {
   final _reasonCtrl = TextEditingController();
+  late OrderRecord _order;
   bool _busy = false;
   String? _err;
+
+  @override
+  void initState() {
+    super.initState();
+    _order = widget.order;
+  }
 
   @override
   void dispose() {
@@ -211,10 +224,12 @@ class _CancelOrderSheetState extends ConsumerState<_CancelOrderSheet> {
   }
 
   Future<void> _submit() async {
-    final needsReason = widget.order.cancelNeedsReason;
+    final needsReason = _order.cancelNeedsReason;
     final reason = _reasonCtrl.text.trim();
-    if (needsReason && reason.isEmpty) {
-      setState(() => _err = 'Reason is required because items went to the kitchen.');
+    if (needsReason && reason.length < 2) {
+      setState(
+        () => _err = 'Enter a cancellation reason (at least 2 characters) because items went to the kitchen.',
+      );
       return;
     }
 
@@ -224,13 +239,22 @@ class _CancelOrderSheetState extends ConsumerState<_CancelOrderSheet> {
     });
     try {
       await ref.read(orderControllerProvider.notifier).cancelOrder(
-            reason: reason.isEmpty ? null : reason,
+            reason: needsReason ? reason : null,
           );
       if (!mounted) return;
       Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;
       final msg = e.toString();
+      final lower = msg.toLowerCase();
+      if (lower.contains('kot') || lower.contains('reason') || lower.contains('fired')) {
+        await ref.read(orderControllerProvider.notifier).refreshOrder();
+        if (!mounted) return;
+        final latest = ref.read(orderControllerProvider).order;
+        if (latest != null && latest.id == _order.id) {
+          _order = latest;
+        }
+      }
       setState(() {
         _busy = false;
         _err = msg;
@@ -240,7 +264,7 @@ class _CancelOrderSheetState extends ConsumerState<_CancelOrderSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final o = widget.order;
+    final o = _order;
     final isEmpty = o.lines.isEmpty;
     final needsReason = o.cancelNeedsReason;
 
@@ -274,6 +298,10 @@ class _CancelOrderSheetState extends ConsumerState<_CancelOrderSheet> {
             const SizedBox(height: 12),
             TextField(
               controller: _reasonCtrl,
+              autofocus: true,
+              onChanged: (_) {
+                if (_err != null) setState(() => _err = null);
+              },
               decoration: InputDecoration(
                 labelText: 'Cancellation reason *',
                 hintText: 'Walkout, wrong table, guest left...',

@@ -4,17 +4,16 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common_widgets.dart';
 
-/// Modal for seating guests at a vacant table or starting a takeaway/delivery order.
+/// Modal for seating guests at a vacant dine-in table.
 Future<Map<String, dynamic>?> showSeatGuestsModal(
   BuildContext context, {
   required ApiClient api,
-  Map<String, dynamic>? table,
+  required Map<String, dynamic> table,
   List<dynamic> waiters = const [],
   required bool isDeskOrAdmin,
-  String serviceType = 'DINE_IN',
 }) async {
-  final int capacity = (table?['capacity'] as int?) ?? 4;
-  int guests = table != null ? (capacity >= 2 ? 2 : 1) : 2;
+  final int capacity = (table['capacity'] as int?) ?? 4;
+  int guests = capacity >= 2 ? 2 : 1;
   int adults = guests;
   int children = 0;
   String? selectedWaiterId;
@@ -22,8 +21,6 @@ Future<Map<String, dynamic>?> showSeatGuestsModal(
   final customerNameCtrl = TextEditingController();
   final customerPhoneCtrl = TextEditingController();
   final notesCtrl = TextEditingController();
-  String currentServiceType =
-      table == null ? (serviceType == 'DINE_IN' ? 'TAKEAWAY' : serviceType) : 'DINE_IN';
   bool submitting = false;
 
   return showDialog<Map<String, dynamic>>(
@@ -31,7 +28,7 @@ Future<Map<String, dynamic>?> showSeatGuestsModal(
     barrierDismissible: false,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setState) {
-        final exceedsCapacity = table != null && guests > capacity;
+        final exceedsCapacity = guests > capacity;
         return AlertDialog(
           title: Row(
             children: [
@@ -49,14 +46,13 @@ Future<Map<String, dynamic>?> showSeatGuestsModal(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      table != null ? 'Seat Guests · ${table['table_number']}' : 'New $currentServiceType Order',
+                      'Seat Guests · ${table['table_number']}',
                       style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                     ),
-                    if (table != null)
-                      Text(
-                        '${table['section_name'] ?? 'Floor'} · Capacity: $capacity seats',
-                        style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary, fontWeight: FontWeight.w500),
-                      ),
+                    Text(
+                      '${table['section_name'] ?? 'Floor'} · Capacity: $capacity seats',
+                      style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary, fontWeight: FontWeight.w500),
+                    ),
                   ],
                 ),
               ),
@@ -69,17 +65,6 @@ Future<Map<String, dynamic>?> showSeatGuestsModal(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (table == null) ...[
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'TAKEAWAY', label: Text('Takeaway')),
-                        ButtonSegment(value: 'DELIVERY', label: Text('Delivery')),
-                      ],
-                      selected: {currentServiceType},
-                      onSelectionChanged: (s) => setState(() => currentServiceType = s.first),
-                    ),
-                    const SizedBox(height: 14),
-                  ],
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                     decoration: BoxDecoration(
@@ -259,8 +244,8 @@ Future<Map<String, dynamic>?> showSeatGuestsModal(
                       setState(() => submitting = true);
                       try {
                         final res = await api.post('/orders', data: {
-                          'tableId': table?['id'],
-                          'serviceType': currentServiceType,
+                          'tableId': table['id'],
+                          'serviceType': 'DINE_IN',
                           'guestCount': guests,
                           'adultsCount': adults,
                           'childrenCount': children,
@@ -288,8 +273,37 @@ Future<Map<String, dynamic>?> showSeatGuestsModal(
   );
 }
 
-/// Complete Billing & Payment modal with Cash/UPI/Card, split payments, received amount + change due,
-/// Void, Reprint, and Close Order enforcement.
+class _SplitPaymentRow {
+  _SplitPaymentRow({
+    required this.method,
+    int amountPaise = 0,
+    String reference = '',
+  })  : amountCtrl = TextEditingController(
+          text: amountPaise > 0 ? (amountPaise / 100).toStringAsFixed(2) : '',
+        ),
+        refCtrl = TextEditingController(text: reference);
+
+  String method; // CASH | UPI | CARD | OTHER
+  final TextEditingController amountCtrl;
+  final TextEditingController refCtrl;
+
+  int get amountPaise {
+    final val = double.tryParse(amountCtrl.text.trim());
+    if (val == null || val.isNaN || val.isInfinite || val <= 0) return 0;
+    return (val * 100).round();
+  }
+
+  void dispose() {
+    amountCtrl.dispose();
+    refCtrl.dispose();
+  }
+}
+
+/// Complete Billing & Payment modal:
+/// - Bills start UNPAID with NO printing allowed before payment.
+/// - Allows cancelling dishes from an UNPAID bill with a required reason (recalculates live).
+/// - Supports single or split payments (e.g., half Cash + half UPI).
+/// - Marks status PAID on payment confirmation and unlocks Print Bill afterwards.
 Future<bool> showBillSettlementDialog(
   BuildContext context, {
   required ApiClient api,
@@ -306,7 +320,9 @@ Future<bool> showBillSettlementDialog(
           .toList() ??
       [];
   bool loading = false;
-  bool orderClosed = false;
+  bool orderClosed = bill != null && (bill['status'] == 'PAID' || bill['status'] == 'PARTIALLY_REFUNDED');
+  bool hasPrintedAfterPay = false;
+  bool splitRowsInitialized = false;
 
   String discountType = (order['discount_type'] as String?) ?? 'NONE';
   final discountValCtrl = TextEditingController(
@@ -315,12 +331,39 @@ Future<bool> showBillSettlementDialog(
         : ((order['discount_value'] as int?) ?? 0).toString(),
   );
 
-  String payMethod = 'CASH';
-  final payAmountCtrl = TextEditingController();
-  final payRefCtrl = TextEditingController();
-  final receivedCashCtrl = TextEditingController();
+  final splitRows = <_SplitPaymentRow>[];
 
-  Future<void> refreshBill(StateSetter setState) async {
+  void resetRowsToSingle(String method, int duePaise) {
+    for (final r in splitRows) {
+      r.dispose();
+    }
+    splitRows
+      ..clear()
+      ..add(_SplitPaymentRow(method: method, amountPaise: duePaise));
+    splitRowsInitialized = true;
+  }
+
+  void setHalfCashUpi(int duePaise) {
+    final cashHalf = duePaise ~/ 2;
+    final upiHalf = duePaise - cashHalf;
+    for (final r in splitRows) {
+      r.dispose();
+    }
+    splitRows
+      ..clear()
+      ..add(_SplitPaymentRow(method: 'CASH', amountPaise: cashHalf))
+      ..add(_SplitPaymentRow(method: 'UPI', amountPaise: upiHalf));
+    splitRowsInitialized = true;
+  }
+
+  int computePaidSoFar() {
+    return payments.fold<int>(
+      0,
+      (s, p) => s + ((p['is_reversal'] == 1 ? -(p['amount'] as int) : (p['amount'] as int))),
+    );
+  }
+
+  Future<void> refreshBill(StateSetter setState, {bool resetSplits = false}) async {
     if (bill == null) return;
     final detail = await api.get('/bills/${bill!['id']}');
     setState(() {
@@ -329,16 +372,114 @@ Future<bool> showBillSettlementDialog(
       payments = (detail['payments'] as List<dynamic>?) ?? [];
       if (detail['items'] != null) items = detail['items'] as List<dynamic>;
       final gt = (bill!['grand_total'] as int?) ?? 0;
-      final paid = payments.fold<int>(
-        0,
-        (s, p) => s + ((p['is_reversal'] == 1 ? -(p['amount'] as int) : (p['amount'] as int))),
-      );
-      final due = (gt - paid).clamp(0, gt);
-      payAmountCtrl.text = (due / 100).toStringAsFixed(2);
-      if (receivedCashCtrl.text.isEmpty && due > 0) {
-        receivedCashCtrl.text = (due / 100).toStringAsFixed(2);
+      final due = (gt - computePaidSoFar()).clamp(0, gt);
+      if (resetSplits || !splitRowsInitialized) {
+        resetRowsToSingle('CASH', due);
       }
     });
+  }
+
+  Future<void> cancelDishFromBill(BuildContext ctx, StateSetter setState, Map<String, dynamic> item) async {
+    final billable = (item['billable_quantity'] as int?) ?? 0;
+    if (billable <= 0) return;
+    int cancelQty = 1;
+    final reasonCtrl = TextEditingController();
+    final presets = ['Customer changed mind', 'Ordered by mistake', 'Delayed', 'Quality issue'];
+
+    final confirmed = await showDialog<bool>(
+      context: ctx,
+      builder: (dCtx) => StatefulBuilder(
+        builder: (dCtx, setD) => AlertDialog(
+          title: Text('Cancel Dish · ${item['dish_name']}'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${item['portion_name'] ?? ''} · Unit ${formatPaise(item['unit_price'])}',
+                  style: const TextStyle(fontSize: 12.5, color: AppColors.textSecondary),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    const Text('Quantity to cancel:', style: TextStyle(fontWeight: FontWeight.w600)),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: cancelQty > 1 ? () => setD(() => cancelQty--) : null,
+                      icon: const Icon(Icons.remove_circle_outline),
+                    ),
+                    Text('$cancelQty / $billable', style: const TextStyle(fontWeight: FontWeight.w800)),
+                    IconButton(
+                      onPressed: cancelQty < billable ? () => setD(() => cancelQty++) : null,
+                      icon: const Icon(Icons.add_circle_outline),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: presets
+                      .map(
+                        (p) => ActionChip(
+                          label: Text(p, style: const TextStyle(fontSize: 11.5)),
+                          onPressed: () {
+                            reasonCtrl.text = p;
+                            setD(() {});
+                          },
+                        ),
+                      )
+                      .toList(),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: reasonCtrl,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Reason for cancelling *',
+                    hintText: 'Required — min 2 characters',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dCtx, false), child: const Text('Keep Dish')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger, foregroundColor: Colors.white),
+              onPressed: () {
+                if (reasonCtrl.text.trim().length < 2) {
+                  showAppToast(dCtx, 'Please enter a cancellation reason (min 2 characters)', isError: true);
+                  return;
+                }
+                Navigator.pop(dCtx, true);
+              },
+              child: const Text('Cancel Dish'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final reason = reasonCtrl.text.trim();
+    reasonCtrl.dispose();
+    if (confirmed == true && reason.length >= 2) {
+      try {
+        await api.post('/order-lines/${item['id']}/cancel', data: {
+          'quantity': cancelQty,
+          'reason': reason,
+        });
+        await refreshBill(setState, resetSplits: true);
+        onChanged();
+        if (ctx.mounted) {
+          showAppToast(ctx, 'Cancelled $cancelQty × ${item['dish_name']} ($reason). Bill recalculated.');
+        }
+      } catch (e) {
+        if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
+      }
+    }
   }
 
   await showDialog<void>(
@@ -357,13 +498,10 @@ Future<bool> showBillSettlementDialog(
                 payments = (detail['payments'] as List<dynamic>?) ?? [];
                 if (detail['items'] != null) items = detail['items'] as List<dynamic>;
                 final gt = (bill!['grand_total'] as int?) ?? 0;
-                final paid = payments.fold<int>(
-                  0,
-                  (s, p) => s + ((p['is_reversal'] == 1 ? -(p['amount'] as int) : (p['amount'] as int))),
-                );
-                final due = (gt - paid).clamp(0, gt);
-                payAmountCtrl.text = (due / 100).toStringAsFixed(2);
-                receivedCashCtrl.text = (due / 100).toStringAsFixed(2);
+                final due = (gt - computePaidSoFar()).clamp(0, gt);
+                if (!splitRowsInitialized) {
+                  resetRowsToSingle('CASH', due);
+                }
               });
             }
           }).catchError((_) {
@@ -372,22 +510,20 @@ Future<bool> showBillSettlementDialog(
         }
 
         final isIssued = bill != null && bill!['is_saved'] == 0;
+        final isVoided = bill != null && bill!['status'] == 'VOIDED';
         final isPaid = bill != null && (bill!['status'] == 'PAID' || bill!['status'] == 'PARTIALLY_REFUNDED');
         final grandTotal = (bill?['grand_total'] as int?) ?? (order['grand_total'] as int?) ?? 0;
-        final paidSoFar = payments.fold<int>(
-          0,
-          (s, p) => s + ((p['is_reversal'] == 1 ? -(p['amount'] as int) : (p['amount'] as int))),
-        );
+        final paidSoFar = computePaidSoFar();
         final balanceDue = (grandTotal - paidSoFar).clamp(0, grandTotal);
 
-        if (payAmountCtrl.text.isEmpty && balanceDue > 0) {
-          payAmountCtrl.text = (balanceDue / 100).toStringAsFixed(2);
-          receivedCashCtrl.text = (balanceDue / 100).toStringAsFixed(2);
+        if (bill != null && !isPaid && !isVoided && !splitRowsInitialized && balanceDue > 0) {
+          resetRowsToSingle('CASH', balanceDue);
         }
 
-        final payPaise = ((double.tryParse(payAmountCtrl.text.trim()) ?? 0) * 100).round();
-        final recvPaise = ((double.tryParse(receivedCashCtrl.text.trim()) ?? 0) * 100).round();
-        final changeDue = payMethod == 'CASH' && recvPaise > payPaise ? recvPaise - payPaise : 0;
+        final enteredTotalPaise = splitRows.fold<int>(0, (s, r) => s + r.amountPaise);
+        final remainingPaise = balanceDue - enteredTotalPaise;
+        final canMarkPaidNow = enteredTotalPaise > 0 && remainingPaise <= 0;
+        final canCancelBillDishes = bill != null && !isPaid && !isVoided && isDeskOrAdmin;
 
         return AlertDialog(
           title: Row(
@@ -401,11 +537,11 @@ Future<bool> showBillSettlementDialog(
                     Text(
                       bill == null
                           ? 'Generate Bill · ${order['order_number']}'
-                          : '${bill!['bill_number'] ?? 'Saved Draft'} · ${order['order_number']}',
+                          : 'Billing · ${bill!['bill_number'] ?? 'Saved Draft'}',
                       style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
                     ),
                     Text(
-                      '${order['table_number'] ?? order['service_type']} · Guests: ${order['guest_count'] ?? '-'} · Waiter: ${order['waiter_name'] ?? 'Desk'}',
+                      '${order['table_number'] ?? 'Table'} · ${order['order_number']} · Guests: ${order['guest_count'] ?? '-'} · Waiter: ${order['waiter_name'] ?? 'Desk'}',
                       style: const TextStyle(fontSize: 12, color: AppColors.textSecondary, fontWeight: FontWeight.w500),
                     ),
                   ],
@@ -413,20 +549,20 @@ Future<bool> showBillSettlementDialog(
               ),
               if (bill != null)
                 StatusPill(
-                  label: bill!['is_saved'] == 1 ? 'SAVED DRAFT' : (bill!['status'] as String),
-                  fg: isPaid ? AppColors.billingFg : AppColors.occupiedFg,
-                  bg: isPaid ? AppColors.billingBg : AppColors.occupiedBg,
+                  label: bill!['is_saved'] == 1 ? 'UNPAID DRAFT' : (bill!['status'] as String),
+                  fg: isPaid ? AppColors.billingFg : (isVoided ? AppColors.danger : AppColors.occupiedFg),
+                  bg: isPaid ? AppColors.billingBg : (isVoided ? AppColors.danger.withValues(alpha: 0.1) : AppColors.occupiedBg),
                 ),
             ],
           ),
           content: SizedBox(
-            width: 620,
+            width: 680,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Ordered Items Preview
+                  // Bill Items with Cancel Dish + Reason
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
@@ -437,29 +573,65 @@ Future<bool> showBillSettlementDialog(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('BILL ITEMS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textSecondary)),
+                        Row(
+                          children: [
+                            const Text('BILL ITEMS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textSecondary)),
+                            const Spacer(),
+                            if (canCancelBillDishes)
+                              const Text(
+                                'Click cancel to remove a dish with reason',
+                                style: TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                              ),
+                          ],
+                        ),
                         const SizedBox(height: 6),
-                        ...items.map((i) => Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
+                        if (items.isEmpty)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 8),
+                            child: Text('No billable items', style: TextStyle(fontSize: 12.5, color: AppColors.textSecondary)),
+                          )
+                        else
+                          ...items.map((raw) {
+                            final i = raw as Map<String, dynamic>;
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 3),
                               child: Row(
                                 children: [
                                   Expanded(
                                     child: Text(
                                       '${i['billable_quantity']} × ${i['dish_name']} (${i['portion_name']})',
-                                      style: const TextStyle(fontSize: 13),
+                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
                                     ),
                                   ),
                                   Text(
                                     '${formatPaise(i['unit_price'])} × ${i['billable_quantity']} = ',
                                     style: const TextStyle(fontSize: 11.5, color: AppColors.textSecondary),
                                   ),
-                                  Text(
-                                    formatPaise(i['billable_total']),
-                                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                                  SizedBox(
+                                    width: 78,
+                                    child: Text(
+                                      formatPaise(i['billable_total']),
+                                      textAlign: TextAlign.right,
+                                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                                    ),
                                   ),
+                                  if (canCancelBillDishes) ...[
+                                    const SizedBox(width: 6),
+                                    Tooltip(
+                                      message: 'Cancel dish from bill (reason required)',
+                                      child: IconButton(
+                                        visualDensity: VisualDensity.compact,
+                                        constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                                        padding: EdgeInsets.zero,
+                                        onPressed: () => cancelDishFromBill(ctx, setState, i),
+                                        icon: const Icon(Icons.cancel_outlined, size: 17, color: AppColors.danger),
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               ),
-                            )),
+                            );
+                          }),
                       ],
                     ),
                   ),
@@ -507,8 +679,10 @@ Future<bool> showBillSettlementDialog(
                         _BillLine('Subtotal', formatPaise(bill?['subtotal'] ?? order['subtotal'])),
                         if (((bill?['discount_amount'] ?? order['discount_amount']) as int? ?? 0) > 0)
                           _BillLine('Discount', '-${formatPaise(bill?['discount_amount'] ?? order['discount_amount'])}'),
-                        _BillLine('CGST', formatPaise(bill?['cgst_amount'] ?? order['cgst_amount'])),
-                        _BillLine('SGST', formatPaise(bill?['sgst_amount'] ?? order['sgst_amount'])),
+                        if (((bill?['cgst_amount'] ?? order['cgst_amount']) as int? ?? 0) > 0)
+                          _BillLine('CGST', formatPaise(bill?['cgst_amount'] ?? order['cgst_amount'])),
+                        if (((bill?['sgst_amount'] ?? order['sgst_amount']) as int? ?? 0) > 0)
+                          _BillLine('SGST', formatPaise(bill?['sgst_amount'] ?? order['sgst_amount'])),
                         if ((bill?['rounding_adjustment'] as int? ?? 0) != 0)
                           _BillLine('Rounding', formatPaise(bill!['rounding_adjustment'])),
                         const Divider(height: 16),
@@ -519,6 +693,45 @@ Future<bool> showBillSettlementDialog(
                       ],
                     ),
                   ),
+
+                  // Paid confirmation banner
+                  if (isPaid) ...[
+                    const SizedBox(height: 12),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: AppColors.billingBg,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: AppColors.billingBorder),
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(Icons.check_circle_rounded, color: AppColors.billingFg, size: 22),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                const Text(
+                                  'BILL PAID — Ready to Print',
+                                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w800, color: AppColors.billingFg),
+                                ),
+                                Text(
+                                  payments.isNotEmpty
+                                      ? payments
+                                          .where((p) => p['is_reversal'] == 0)
+                                          .map((p) => '${p['method']}: ${formatPaise(p['amount'])}')
+                                          .join('  ·  ')
+                                      : 'Payment settled',
+                                  style: const TextStyle(fontSize: 12, color: AppColors.billingFg, fontWeight: FontWeight.w600),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
 
                   if (bill != null && bill!['waiter_marked_paid'] == 1 && !isPaid) ...[
                     const SizedBox(height: 10),
@@ -535,7 +748,7 @@ Future<bool> showBillSettlementDialog(
                           SizedBox(width: 8),
                           Expanded(
                             child: Text(
-                              'Waiter marked cash collected. Receptionist settlement is required to close the table.',
+                              'Waiter marked cash collected. Receptionist settlement is required to mark Paid.',
                               style: TextStyle(fontSize: 12.5, color: AppColors.occupiedFg, fontWeight: FontWeight.w600),
                             ),
                           ),
@@ -544,64 +757,159 @@ Future<bool> showBillSettlementDialog(
                     ),
                   ],
 
-                  if (bill != null && !isPaid && bill!['status'] != 'VOIDED') ...[
-                    const SizedBox(height: 16),
-                    const Text('PAYMENT COLLECTION', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textSecondary)),
-                    const SizedBox(height: 8),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'CASH', label: Text('Cash'), icon: Icon(Icons.payments_outlined, size: 16)),
-                        ButtonSegment(value: 'UPI', label: Text('UPI'), icon: Icon(Icons.qr_code_scanner, size: 16)),
-                        ButtonSegment(value: 'CARD', label: Text('Card'), icon: Icon(Icons.credit_card, size: 16)),
-                        ButtonSegment(value: 'OTHER', label: Text('Other'), icon: Icon(Icons.more_horiz, size: 16)),
-                      ],
-                      selected: {payMethod},
-                      onSelectionChanged: (s) => setState(() => payMethod = s.first),
-                    ),
-                    const SizedBox(height: 10),
+                  // Split Payment Collection (only while UNPAID)
+                  if (bill != null && !isPaid && !isVoided) ...[
+                    const SizedBox(height: 14),
                     Row(
                       children: [
-                        Expanded(
-                          child: TextField(
-                            controller: payAmountCtrl,
-                            keyboardType: TextInputType.number,
-                            decoration: const InputDecoration(labelText: 'Pay Amount (₹)'),
-                            onChanged: (_) => setState(() {}),
-                          ),
+                        const Text('PAYMENT (CASH / UPI / CARD / SPLIT)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: AppColors.textSecondary)),
+                        const Spacer(),
+                        const Icon(Icons.lock_outline, size: 13, color: AppColors.occupiedFg),
+                        const SizedBox(width: 4),
+                        const Text(
+                          'Print locked until PAID',
+                          style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.occupiedFg),
                         ),
-                        const SizedBox(width: 10),
-                        if (payMethod == 'CASH')
-                          Expanded(
-                            child: TextField(
-                              controller: receivedCashCtrl,
-                              keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(labelText: 'Cash Received (₹)'),
-                              onChanged: (_) => setState(() {}),
-                            ),
-                          )
-                        else
-                          Expanded(
-                            child: TextField(
-                              controller: payRefCtrl,
-                              decoration: const InputDecoration(labelText: 'Txn Reference (optional)'),
-                            ),
-                          ),
                       ],
                     ),
-                    if (changeDue > 0) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        'Change Due: ${formatPaise(changeDue)}',
-                        style: const TextStyle(fontWeight: FontWeight.w700, color: AppColors.billingFg, fontSize: 14),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ActionChip(
+                          avatar: const Icon(Icons.payments_outlined, size: 15),
+                          label: const Text('Full Cash'),
+                          onPressed: () => setState(() => resetRowsToSingle('CASH', balanceDue)),
+                        ),
+                        ActionChip(
+                          avatar: const Icon(Icons.qr_code_scanner, size: 15),
+                          label: const Text('Full UPI'),
+                          onPressed: () => setState(() => resetRowsToSingle('UPI', balanceDue)),
+                        ),
+                        ActionChip(
+                          avatar: const Icon(Icons.credit_card, size: 15),
+                          label: const Text('Full Card'),
+                          onPressed: () => setState(() => resetRowsToSingle('CARD', balanceDue)),
+                        ),
+                        ActionChip(
+                          avatar: const Icon(Icons.call_split_rounded, size: 15),
+                          label: const Text('Split 50/50 (Cash + UPI)'),
+                          onPressed: () => setState(() => setHalfCashUpi(balanceDue)),
+                        ),
+                        ActionChip(
+                          avatar: const Icon(Icons.add, size: 15),
+                          label: const Text('Add Payment Split'),
+                          onPressed: () => setState(() {
+                            final used = splitRows.map((r) => r.method).toSet();
+                            final nextMethod = !used.contains('CASH')
+                                ? 'CASH'
+                                : (!used.contains('UPI') ? 'UPI' : 'CARD');
+                            final rem = remainingPaise > 0 ? remainingPaise : 0;
+                            splitRows.add(_SplitPaymentRow(method: nextMethod, amountPaise: rem));
+                          }),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    ...splitRows.asMap().entries.map((entry) {
+                      final idx = entry.key;
+                      final row = entry.value;
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 122,
+                              child: DropdownButtonFormField<String>(
+                                initialValue: row.method,
+                                isExpanded: true,
+                                decoration: const InputDecoration(labelText: 'Method'),
+                                items: const [
+                                  DropdownMenuItem(value: 'CASH', child: Text('Cash')),
+                                  DropdownMenuItem(value: 'UPI', child: Text('UPI')),
+                                  DropdownMenuItem(value: 'CARD', child: Text('Card')),
+                                  DropdownMenuItem(value: 'OTHER', child: Text('Other')),
+                                ],
+                                onChanged: (v) => setState(() => row.method = v ?? 'CASH'),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            SizedBox(
+                              width: 150,
+                              child: TextField(
+                                controller: row.amountCtrl,
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                decoration: const InputDecoration(labelText: 'Amount (₹)', prefixText: '₹ '),
+                                onChanged: (_) => setState(() {}),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: row.refCtrl,
+                                decoration: InputDecoration(
+                                  labelText: row.method == 'CASH' ? 'Cash note (opt)' : 'Txn ref (opt)',
+                                ),
+                              ),
+                            ),
+                            if (splitRows.length > 1) ...[
+                              const SizedBox(width: 4),
+                              IconButton(
+                                tooltip: 'Remove split',
+                                onPressed: () => setState(() {
+                                  final removed = splitRows.removeAt(idx);
+                                  removed.dispose();
+                                }),
+                                icon: const Icon(Icons.close, size: 18, color: AppColors.textSecondary),
+                              ),
+                            ],
+                          ],
+                        ),
+                      );
+                    }),
+                    const SizedBox(height: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                      decoration: BoxDecoration(
+                        color: canMarkPaidNow ? AppColors.billingBg : AppColors.occupiedBg,
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(
+                          color: canMarkPaidNow ? AppColors.billingBorder : AppColors.occupiedBorder,
+                        ),
                       ),
-                    ],
+                      child: Row(
+                        children: [
+                          Text(
+                            'Entered: ${formatPaise(enteredTotalPaise)}',
+                            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                          ),
+                          const Spacer(),
+                          Text(
+                            remainingPaise > 0
+                                ? 'Remaining: ${formatPaise(remainingPaise)} (stays UNPAID)'
+                                : (remainingPaise == 0
+                                    ? 'Balanced — Ready to mark PAID ✓'
+                                    : 'Change Due: ${formatPaise(-remainingPaise)} — Ready to mark PAID ✓'),
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w700,
+                              color: canMarkPaidNow ? AppColors.billingFg : AppColors.occupiedFg,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ],
                 ],
               ),
             ),
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Close Window')),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(isPaid ? 'Done (Return to Floor)' : 'Close Window'),
+            ),
             if (bill == null || bill!['is_saved'] == 1) ...[
               OutlinedButton(
                 onPressed: () async {
@@ -614,11 +922,12 @@ Future<bool> showBillSettlementDialog(
                       'saveOnly': true,
                       'discountType': discountType,
                       'discountValue': dVal,
+                      'autoPrint': false,
                     });
                     bill = res['bill'] as Map<String, dynamic>;
-                    await refreshBill(setState);
+                    await refreshBill(setState, resetSplits: true);
                     onChanged();
-                    if (ctx.mounted) showAppToast(ctx, 'Saved as draft (no bill number consumed)');
+                    if (ctx.mounted) showAppToast(ctx, 'Saved as unpaid draft (no print)');
                   } catch (e) {
                     if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
                   }
@@ -636,20 +945,20 @@ Future<bool> showBillSettlementDialog(
                       'saveOnly': false,
                       'discountType': discountType,
                       'discountValue': dVal,
-                      'autoPrint': true,
+                      'autoPrint': false,
                     });
                     bill = res['bill'] as Map<String, dynamic>;
-                    await refreshBill(setState);
+                    await refreshBill(setState, resetSplits: true);
                     onChanged();
-                    if (ctx.mounted) showAppToast(ctx, 'Issued bill ${bill!['bill_number']}');
+                    if (ctx.mounted) showAppToast(ctx, 'Bill ${bill!['bill_number']} generated (UNPAID). Pay to print.');
                   } catch (e) {
                     if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
                   }
                 },
-                child: const Text('Generate Bill & Print'),
+                child: const Text('Generate Bill'),
               ),
             ],
-            if (bill != null && isIssued && !isPaid && bill!['status'] != 'VOIDED' && isDeskOrAdmin)
+            if (bill != null && isIssued && !isPaid && !isVoided && isDeskOrAdmin)
               OutlinedButton(
                 style: OutlinedButton.styleFrom(foregroundColor: AppColors.danger),
                 onPressed: () async {
@@ -665,7 +974,7 @@ Future<bool> showBillSettlementDialog(
                       actions: [
                         TextButton(onPressed: () => Navigator.pop(dCtx, false), child: const Text('Cancel')),
                         ElevatedButton(
-                          style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger),
+                          style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger, foregroundColor: Colors.white),
                           onPressed: () => Navigator.pop(dCtx, true),
                           child: const Text('Void Bill'),
                         ),
@@ -687,79 +996,97 @@ Future<bool> showBillSettlementDialog(
                 },
                 child: const Text('Void'),
               ),
-            if (bill != null && bill!['status'] != 'VOIDED')
-              OutlinedButton.icon(
-                onPressed: () async {
-                  try {
-                    await api.post('/bills/${bill!['id']}/print');
-                    if (ctx.mounted) showAppToast(ctx, 'Reprint job queued');
-                  } catch (e) {
-                    if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
-                  }
-                },
-                icon: const Icon(Icons.print_outlined, size: 17),
-                label: const Text('Reprint'),
+            // Print is strictly disabled until bill status is PAID!
+            if (bill != null && !isVoided)
+              Tooltip(
+                message: isPaid ? 'Print paid bill' : 'Bill must be PAID via Cash / UPI / Card before printing',
+                child: isPaid
+                    ? ElevatedButton.icon(
+                        onPressed: () async {
+                          try {
+                            await api.post('/bills/${bill!['id']}/print');
+                            setState(() => hasPrintedAfterPay = true);
+                            if (ctx.mounted) showAppToast(ctx, 'Paid bill sent to printer');
+                          } catch (e) {
+                            if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
+                          }
+                        },
+                        icon: const Icon(Icons.print_rounded, size: 17),
+                        label: Text(hasPrintedAfterPay ? 'Reprint Bill' : 'Print Bill'),
+                      )
+                    : OutlinedButton.icon(
+                        onPressed: null,
+                        icon: const Icon(Icons.print_disabled_outlined, size: 17),
+                        label: const Text('Print Bill'),
+                      ),
               ),
-            if (bill != null && !isPaid && bill!['status'] != 'VOIDED')
-              ElevatedButton(
+            if (bill != null && !isPaid && !isVoided)
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: canMarkPaidNow ? AppColors.success : AppColors.gold,
+                  foregroundColor: canMarkPaidNow ? Colors.white : AppColors.navyDark,
+                ),
                 onPressed: () async {
+                  final payloadPayments = splitRows
+                      .where((r) => r.amountPaise > 0)
+                      .map((r) => {
+                            'method': r.method,
+                            'amount': r.amountPaise,
+                            'reference': r.refCtrl.text.trim().isEmpty ? null : r.refCtrl.text.trim(),
+                          })
+                      .toList();
+                  if (payloadPayments.isEmpty) {
+                    showAppToast(ctx, 'Enter Cash / UPI / Card payment amount(s)', isError: true);
+                    return;
+                  }
                   try {
-                    final amtPaise = ((double.tryParse(payAmountCtrl.text.trim()) ?? 0) * 100).round();
-                    if (amtPaise <= 0) {
-                      showAppToast(ctx, 'Enter a valid payment amount', isError: true);
-                      return;
-                    }
                     final res = await api.post('/bills/${bill!['id']}/settle', data: {
-                      'payments': [
-                        {
-                          'method': payMethod,
-                          'amount': amtPaise,
-                          'reference': payRefCtrl.text.trim().isEmpty ? null : payRefCtrl.text.trim(),
-                        }
-                      ],
+                      'payments': payloadPayments,
                     });
                     onChanged();
-                    if (res['settled'] == true && ctx.mounted) {
-                      orderClosed = true;
+                    await refreshBill(setState, resetSplits: true);
+                    if (res['settled'] == true) {
+                      setState(() => orderClosed = true);
                       final warnings = (res['stockWarnings'] as List<dynamic>?) ?? const [];
-                      Navigator.pop(ctx);
-                      if (context.mounted) {
+                      if (ctx.mounted) {
                         if (warnings.isNotEmpty) {
                           final msg = warnings
                               .map((w) => (w as Map<String, dynamic>)['message'] as String? ?? '')
                               .where((s) => s.isNotEmpty)
                               .join(' ');
-                          showAppToast(
-                            context,
-                            'Order settled. Warning: $msg',
-                            isError: true,
-                          );
+                          showAppToast(ctx, 'Bill PAID. Warning: $msg', isError: true);
                         } else {
-                          showAppToast(context, 'Payment confirmed! Order settled & table is now Vacant.');
+                          showAppToast(ctx, 'Bill marked PAID! You can now print the bill.');
                         }
                       }
-                    } else {
-                      await refreshBill(setState);
-                      if (ctx.mounted) {
-                        showAppToast(
-                          ctx,
-                          res['waiterMarkedPaid'] == true
-                              ? 'Marked paid (awaiting receptionist settlement)'
-                              : 'Partial payment recorded',
-                        );
-                      }
+                    } else if (ctx.mounted) {
+                      showAppToast(
+                        ctx,
+                        res['waiterMarkedPaid'] == true
+                            ? 'Marked paid (awaiting receptionist settlement)'
+                            : 'Partial payment recorded — bill remains UNPAID until settled in full',
+                      );
                     }
                   } catch (e) {
                     if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
                   }
                 },
-                child: Text(isDeskOrAdmin ? 'Confirm Payment & Close' : 'Mark Paid'),
+                icon: const Icon(Icons.check_circle_outline, size: 17),
+                label: Text(
+                  isDeskOrAdmin
+                      ? (canMarkPaidNow ? 'Confirm Payment & Mark PAID' : 'Record Partial Payment')
+                      : 'Mark Paid',
+                ),
               ),
           ],
         );
       },
     ),
   );
+  for (final r in splitRows) {
+    r.dispose();
+  }
+  discountValCtrl.dispose();
   return orderClosed;
 }
 

@@ -23,18 +23,54 @@ export type AppConfig = z.infer<typeof EnvSchema> & {
   lanIp: string | null;
 };
 
-export function detectLanIpv4(): string | null {
-  const nets = os.networkInterfaces();
+const VIRTUAL_ADAPTER_PATTERN =
+  /(vethernet|hyper-v|wsl|docker|virtualbox|vbox|vmware|vmnet|tailscale|zerotier|hamachi|wireguard|tun|tap|ppp|loopback|bluetooth|local area connection\*)/i;
+
+function isPrivateLanIpv4(ip: string): boolean {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+function ipRangeRank(ip: string): number {
+  if (ip.startsWith('192.168.')) return 0;
+  if (ip.startsWith('10.')) return 1;
+  if (isPrivateLanIpv4(ip)) return 2;
+  return 5;
+}
+
+function adapterRank(name: string): number {
+  const lower = name.toLowerCase();
+  if (VIRTUAL_ADAPTER_PATTERN.test(lower)) return 90;
+  if (lower.includes('wi-fi') || lower.includes('wifi') || lower.startsWith('wlan')) return 0;
+  if (lower.includes('ethernet') || lower.startsWith('eth') || lower.startsWith('en')) return 10;
+  return 30;
+}
+
+export function selectPreferredLanIpv4(nets: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string | null {
+  const candidates: Array<{ address: string; score: number }> = [];
   for (const name of Object.keys(nets)) {
     const addrs = nets[name];
     if (!addrs) continue;
+    const baseScore = adapterRank(name);
     for (const addr of addrs) {
-      if (addr.family === 'IPv4' && !addr.internal) {
-        return addr.address;
-      }
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+      if (addr.address.startsWith('169.254.') || addr.address.startsWith('0.')) continue;
+      candidates.push({
+        address: addr.address,
+        score: baseScore + ipRangeRank(addr.address),
+      });
     }
   }
-  return null;
+  candidates.sort((a, b) => a.score - b.score);
+  return candidates[0]?.address ?? null;
+}
+
+export function detectLanIpv4(): string | null {
+  return selectPreferredLanIpv4(os.networkInterfaces());
 }
 
 export function loadConfig(overrides: Partial<Record<string, string>> = {}): AppConfig {

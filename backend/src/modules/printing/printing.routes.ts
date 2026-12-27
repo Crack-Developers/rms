@@ -8,7 +8,7 @@ import { BadRequestError, ConflictError, NotFoundError } from '../../common/erro
 import { nowIso } from '../../common/time.js';
 import { createAuthMiddleware, resolveBranchId } from '../../middleware/auth.js';
 import type { RealtimeHub } from '../../realtime/socket.js';
-import type { PrintingService } from './printing.service.js';
+import { formatTestReceiptText, type PrintingService } from './printing.service.js';
 
 const PrinterCreateSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -238,7 +238,7 @@ export function registerPrintingRoutes(
     const branchId = resolveBranchId(db, request.actor);
     const { id } = z.object({ id: z.string().uuid() }).parse(request.params);
     const printer = db.prepare('SELECT * FROM printers WHERE id = ? AND branch_id = ? AND deleted_at IS NULL').get(id, branchId) as
-      | { id: string; name: string; connection_type: 'USB' | 'LAN'; ip_address: string | null; port: number | null }
+      | { id: string; name: string; connection_type: 'USB' | 'LAN'; ip_address: string | null; port: number | null; paper_width_mm: number }
       | undefined;
     if (!printer) throw new NotFoundError('Printer not found');
 
@@ -256,15 +256,10 @@ export function registerPrintingRoutes(
       }
     }
 
-    const payload = [
-      '================================',
-      '        CAMPBEE RMS TEST        ',
-      '================================',
-      `Printer: ${printer.name}`,
-      `Time: ${new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })}`,
-      'Status: Connection verified OK',
-      '================================',
-    ].join('\n');
+    const payload = formatTestReceiptText({
+      printerName: printer.name,
+      paperWidthMm: printer.paper_width_mm ?? 80,
+    });
 
     const jobId = printingService.enqueuePrintJob({
       branchId,

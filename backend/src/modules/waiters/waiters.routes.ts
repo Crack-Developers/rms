@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { AppConfig } from '../../config/env.js';
+import { detectLanIpv4, type AppConfig } from '../../config/env.js';
 import type { SqliteDb } from '../../db/connection.js';
 import { withTransaction } from '../../db/connection.js';
 import { ConflictError, NotFoundError, BadRequestError } from '../../common/errors.js';
@@ -574,7 +574,7 @@ export function registerWaiterRoutes(
       ).run(tokenId, token, branchId, id, expiresAt, ts);
     });
 
-    const host = config.lanIp ?? '127.0.0.1';
+    const host = detectLanIpv4() ?? config.lanIp ?? '127.0.0.1';
     const baseUrl = `http://${host}:${config.PORT}`;
     const qrPayload = JSON.stringify({
       type: 'campbee-pair',

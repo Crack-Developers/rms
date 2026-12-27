@@ -11,9 +11,11 @@ class AppColors {
 
   static const Color background = Color(0xFFF4F5F9);
   static const Color surface = Color(0xFFFFFFFF);
-  static const Color textPrimary = Color(0xFF202B3C);
-  static const Color textSecondary = Color(0xFF697586);
-  static const Color border = Color(0xFFE3E7ED);
+  static const Color textPrimary = Color(0xFF0F172A);
+  static const Color textSecondary = Color(0xFF475569);
+  static const Color border = Color(0xFFD5DCE6);
+  static const Color borderStrong = Color(0xFFB3C0D1);
+  static const Color textAccent = Color(0xFF7A5200);
 
   // Table & Semantic Status Colors matching POS specification:
   // Vacant: Grey | Occupied: Yellow | Billed: Green | Reserved: Blue | On Hold: Purple | Danger: Red
@@ -108,13 +110,13 @@ class AppTheme {
       scaffoldBackgroundColor: AppColors.background,
       colorScheme: const ColorScheme.light(
         primary: AppColors.gold,
-        onPrimary: Colors.white,
+        onPrimary: AppColors.navyDark,
         secondary: AppColors.navySecondary,
         onSecondary: Colors.white,
         surface: AppColors.surface,
         onSurface: AppColors.textPrimary,
         error: AppColors.danger,
-        outline: AppColors.border,
+        outline: AppColors.borderStrong,
       ),
     );
 
@@ -160,18 +162,22 @@ class AppTheme {
       elevatedButtonTheme: ElevatedButtonThemeData(
         style: ElevatedButton.styleFrom(
           backgroundColor: AppColors.gold,
-          foregroundColor: Colors.white,
+          foregroundColor: AppColors.navyDark,
+          disabledBackgroundColor: const Color(0xFFE2E8F0),
+          disabledForegroundColor: const Color(0xFF64748B),
           elevation: 0,
           minimumSize: const Size(0, 48),
           padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
         style: OutlinedButton.styleFrom(
-          foregroundColor: AppColors.textPrimary,
-          side: const BorderSide(color: AppColors.border),
+          backgroundColor: AppColors.surface,
+          foregroundColor: AppColors.navyDark,
+          disabledForegroundColor: const Color(0xFF64748B),
+          side: const BorderSide(color: AppColors.borderStrong, width: 1.2),
           minimumSize: const Size(0, 46),
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
@@ -180,12 +186,45 @@ class AppTheme {
       ),
       textButtonTheme: TextButtonThemeData(
         style: TextButton.styleFrom(
-          foregroundColor: AppColors.goldHover,
+          foregroundColor: AppColors.textAccent,
+          disabledForegroundColor: const Color(0xFF64748B),
+          overlayColor: AppColors.goldSoft,
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          textStyle: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+          textStyle: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
         ),
       ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) return AppColors.navyDark;
+            return AppColors.surface;
+          }),
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) return Colors.white;
+            return AppColors.navyDark;
+          }),
+          iconColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) return Colors.white;
+            return AppColors.navyDark;
+          }),
+          side: const WidgetStatePropertyAll(BorderSide(color: AppColors.borderStrong, width: 1.1)),
+          textStyle: const WidgetStatePropertyAll(TextStyle(fontWeight: FontWeight.w600, fontSize: 13)),
+        ),
+      ),
+      tabBarTheme: const TabBarThemeData(
+        labelColor: AppColors.navyDark,
+        unselectedLabelColor: AppColors.textSecondary,
+        indicatorColor: AppColors.gold,
+        labelStyle: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5),
+        unselectedLabelStyle: TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
+      ),
       chipTheme: base.chipTheme.copyWith(
+        backgroundColor: AppColors.surface,
+        selectedColor: AppColors.gold,
+        labelStyle: const TextStyle(color: AppColors.navyDark, fontWeight: FontWeight.w600, fontSize: 12.5),
+        secondaryLabelStyle: const TextStyle(color: AppColors.navyDark, fontWeight: FontWeight.w700, fontSize: 12.5),
+        side: const BorderSide(color: AppColors.borderStrong),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),

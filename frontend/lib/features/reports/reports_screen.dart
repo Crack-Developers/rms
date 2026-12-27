@@ -7,18 +7,19 @@ import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../staff_payments/staff_earnings_screen.dart';
 
 class ReportsScreen extends ConsumerStatefulWidget {
-  const ReportsScreen({super.key});
+  const ReportsScreen({super.key, this.initialView = 'sales'});
+  final String initialView;
 
   @override
   ConsumerState<ReportsScreen> createState() => _ReportsScreenState();
 }
 
 class _ReportsScreenState extends ConsumerState<ReportsScreen> {
-  String _view = 'sales'; // sales | waste | bills
+  late String _view; // sales | waste | bills | staff
   String _preset = 'today'; // today | yesterday | custom
-  String _serviceType = 'ALL';
   String _search = '';
   String? _fromDate;
   String? _toDate;
@@ -32,13 +33,25 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   @override
   void initState() {
     super.initState();
+    _view = const {'sales', 'waste', 'bills', 'staff'}.contains(widget.initialView)
+        ? widget.initialView
+        : 'sales';
     _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant ReportsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialView != widget.initialView &&
+        const {'sales', 'waste', 'bills', 'staff'}.contains(widget.initialView)) {
+      _view = widget.initialView;
+    }
   }
 
   Map<String, dynamic> get _queryParams {
     final q = <String, dynamic>{
       'preset': _preset,
-      'serviceType': _serviceType,
+      'serviceType': 'DINE_IN',
     };
     if (_preset == 'custom' && _fromDate != null && _toDate != null) {
       q['fromDate'] = _fromDate;
@@ -211,7 +224,7 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
           ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger),
+            style: ElevatedButton.styleFrom(backgroundColor: AppColors.danger, foregroundColor: Colors.white),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('Issue Refund'),
           ),
@@ -253,89 +266,81 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
                   ButtonSegment(value: 'sales', label: Text('Sales')),
                   ButtonSegment(value: 'waste', label: Text('Waste')),
                   ButtonSegment(value: 'bills', label: Text('Bills')),
+                  ButtonSegment(value: 'staff', label: Text('Staff Earnings')),
                 ],
                 selected: {_view},
                 onSelectionChanged: (s) => setState(() => _view = s.first),
               ),
-              const SizedBox(width: 12),
-              PopupMenuButton<String>(
-                onSelected: (v) async {
-                  if (v == 'custom') {
-                    await _pickCustomRange();
-                  } else {
-                    setState(() => _preset = v);
-                    await _load();
-                  }
-                },
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'today', child: Text('Today')),
-                  PopupMenuItem(value: 'yesterday', child: Text('Yesterday')),
-                  PopupMenuItem(value: 'custom', child: Text('Custom range...')),
-                ],
-                child: OutlinedButton.icon(
-                  onPressed: null,
-                  icon: const Icon(Icons.calendar_today_outlined, size: 15),
-                  label: Text(
-                    _preset == 'custom' && _fromDate != null
-                        ? '$_fromDate → $_toDate'
-                        : (_preset == 'yesterday' ? 'Yesterday' : 'Today'),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              DropdownButton<String>(
-                value: _serviceType,
-                items: const [
-                  DropdownMenuItem(value: 'ALL', child: Text('All Service Types')),
-                  DropdownMenuItem(value: 'DINE_IN', child: Text('Dine-in')),
-                  DropdownMenuItem(value: 'TAKEAWAY', child: Text('Takeaway')),
-                  DropdownMenuItem(value: 'DELIVERY', child: Text('Delivery')),
-                ],
-                onChanged: (v) {
-                  setState(() => _serviceType = v ?? 'ALL');
-                  _load();
-                },
-              ),
-              const Spacer(),
-              SizedBox(
-                width: 270,
-                child: TextField(
-                  decoration: const InputDecoration(
-                    hintText: 'Search dishes or bills...',
-                    prefixIcon: Icon(Icons.search, size: 17),
-                  ),
-                  onChanged: (v) {
-                    _search = v;
-                    _load();
+              if (_view != 'staff') ...[
+                const SizedBox(width: 12),
+                PopupMenuButton<String>(
+                  onSelected: (v) async {
+                    if (v == 'custom') {
+                      await _pickCustomRange();
+                    } else {
+                      setState(() => _preset = v);
+                      await _load();
+                    }
                   },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'today', child: Text('Today')),
+                    PopupMenuItem(value: 'yesterday', child: Text('Yesterday')),
+                    PopupMenuItem(value: 'custom', child: Text('Custom range...')),
+                  ],
+                  child: OutlinedButton.icon(
+                    onPressed: null,
+                    icon: const Icon(Icons.calendar_today_outlined, size: 15),
+                    label: Text(
+                      _preset == 'custom' && _fromDate != null
+                          ? '$_fromDate → $_toDate'
+                          : (_preset == 'yesterday' ? 'Yesterday' : 'Today'),
+                    ),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              OutlinedButton.icon(
-                onPressed: _openArchiveDialog,
-                icon: const Icon(Icons.inventory_2_outlined, size: 17, color: AppColors.goldHover),
-                label: const Text('Export & archive'),
-              ),
-              const SizedBox(width: 8),
-              ElevatedButton.icon(
-                onPressed: _exportCsv,
-                icon: const Icon(Icons.download_outlined, size: 17),
-                label: const Text('Export CSV'),
-              ),
+                const Spacer(),
+                SizedBox(
+                  width: 270,
+                  child: TextField(
+                    decoration: const InputDecoration(
+                      hintText: 'Search dishes or bills...',
+                      prefixIcon: Icon(Icons.search, size: 17),
+                    ),
+                    onChanged: (v) {
+                      _search = v;
+                      _load();
+                    },
+                  ),
+                ),
+                const SizedBox(width: 10),
+                OutlinedButton.icon(
+                  onPressed: _openArchiveDialog,
+                  icon: const Icon(Icons.inventory_2_outlined, size: 17, color: AppColors.goldHover),
+                  label: const Text('Export & archive'),
+                ),
+                const SizedBox(width: 8),
+                ElevatedButton.icon(
+                  onPressed: _exportCsv,
+                  icon: const Icon(Icons.download_outlined, size: 17),
+                  label: const Text('Export CSV'),
+                ),
+              ] else
+                const Spacer(),
             ],
           ),
         ),
         const Divider(),
         Expanded(
-          child: _loading
-              ? const LoadingStateView(message: 'Loading analytics...')
-              : _error != null
-                  ? ErrorStateView(message: _error!, onRetry: _load)
-                  : _view == 'sales'
-                      ? _buildSalesView(summary, paymentBreakdown, dishes)
-                      : _view == 'waste'
-                          ? _buildWasteView()
-                          : _buildBillsView(),
+          child: _view == 'staff'
+              ? const StaffEarningsPanel()
+              : _loading
+                  ? const LoadingStateView(message: 'Loading analytics...')
+                  : _error != null
+                      ? ErrorStateView(message: _error!, onRetry: _load)
+                      : _view == 'sales'
+                          ? _buildSalesView(summary, paymentBreakdown, dishes)
+                          : _view == 'waste'
+                              ? _buildWasteView()
+                              : _buildBillsView(),
         ),
       ],
     );

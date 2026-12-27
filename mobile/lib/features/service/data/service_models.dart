@@ -218,20 +218,24 @@ class FloorTable {
 class MenuCategory {
   final String id;
   final String name;
+  final String itemType; // FOOD | BOTTLE
   final int displayOrder;
   final bool isActive;
 
   const MenuCategory({
     required this.id,
     required this.name,
+    this.itemType = 'FOOD',
     required this.displayOrder,
     required this.isActive,
   });
 
   factory MenuCategory.fromJson(Map<String, dynamic> json) {
+    final rawType = (json['item_type'] as String?)?.toUpperCase();
     return MenuCategory(
       id: json['id'] as String,
       name: (json['name'] as String?) ?? 'Category',
+      itemType: rawType == 'BOTTLE' ? 'BOTTLE' : 'FOOD',
       displayOrder: (json['display_order'] as num?)?.toInt() ?? 0,
       isActive: (json['is_active'] as num?)?.toInt() != 0,
     );
@@ -240,6 +244,7 @@ class MenuCategory {
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
+        'item_type': itemType,
         'display_order': displayOrder,
         'is_active': isActive ? 1 : 0,
       };
@@ -295,6 +300,8 @@ class MenuDish {
   final String categoryName;
   final String name;
   final String? description;
+  final String itemType; // FOOD | BOTTLE
+  final int? bottleSizeMl;
   final double taxRate;
   final bool isAvailable;
   final int displayOrder;
@@ -306,6 +313,8 @@ class MenuDish {
     required this.categoryName,
     required this.name,
     this.description,
+    this.itemType = 'FOOD',
+    this.bottleSizeMl,
     required this.taxRate,
     required this.isAvailable,
     required this.displayOrder,
@@ -328,12 +337,15 @@ class MenuDish {
             .map((e) => DishPortion.fromJson(Map<String, dynamic>.from(e)))
             .toList()
         : <DishPortion>[];
+    final rawType = (json['item_type'] as String?)?.toUpperCase();
     return MenuDish(
       id: json['id'] as String,
       categoryId: (json['category_id'] as String?) ?? '',
       categoryName: (json['category_name'] as String?) ?? '',
       name: (json['name'] as String?) ?? '',
       description: json['description'] as String?,
+      itemType: rawType == 'BOTTLE' ? 'BOTTLE' : 'FOOD',
+      bottleSizeMl: (json['bottle_size_ml'] as num?)?.toInt(),
       taxRate: (json['tax_rate'] as num?)?.toDouble() ?? 5.0,
       isAvailable: (json['is_available'] as num?)?.toInt() != 0 &&
           json['is_available'] != false,
@@ -348,6 +360,8 @@ class MenuDish {
         'category_name': categoryName,
         'name': name,
         'description': description,
+        'item_type': itemType,
+        'bottle_size_ml': bottleSizeMl,
         'tax_rate': taxRate,
         'is_available': isAvailable ? 1 : 0,
         'display_order': displayOrder,

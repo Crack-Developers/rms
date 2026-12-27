@@ -21,8 +21,7 @@ AppVersion={#AppVersion}
 AppPublisher=CampBee RMS
 DefaultDirName={localappdata}\Programs\CampBeeRMS
 DefaultGroupName=CampBee RMS
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
 OutputDir={#OutputDir}
 OutputBaseFilename=CampBeeRMS-Setup-{#AppVersion}
 SetupIconFile=..\..\frontend\windows\runner\resources\app_icon.ico
@@ -56,4 +55,12 @@ Name: "{group}\Uninstall CampBee RMS"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\CampBee RMS"; Filename: "{app}\CampBeeRMS.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""CampBee RMS Backend"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""CampBee RMS Backend"" dir=in action=allow protocol=TCP localport=3001,3011-3020 profile=any"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""CampBee RMS Node Runtime"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""CampBee RMS Node Runtime"" dir=in action=allow program=""{app}\runtime\node.exe"" profile=any"; Flags: runhidden waituntilterminated
 Filename: "{app}\CampBeeRMS.exe"; Description: "Launch CampBee RMS"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""CampBee RMS Backend"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveCampBeeFirewallPort"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""CampBee RMS Node Runtime"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveCampBeeFirewallNode"

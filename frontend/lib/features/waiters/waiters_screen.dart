@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../../core/network/socket_service.dart';
@@ -9,6 +10,8 @@ import '../../core/state/app_state.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/formatters.dart';
 import '../../core/widgets/common_widgets.dart';
+import '../staff_payments/staff_payment_models.dart';
+import '../staff_payments/staff_payment_repository.dart';
 
 class WaitersScreen extends ConsumerStatefulWidget {
   const WaitersScreen({super.key});
@@ -32,18 +35,26 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
   bool _loading = true;
   String? _error;
   List<dynamic> _waiters = [];
+  List<dynamic> _sections = [];
+  List<dynamic> _tables = [];
+  List<dynamic> _allOrders = [];
   Map<String, dynamic> _totals = {};
+  Map<String, dynamic> _periodMeta = {};
   String _search = '';
   String _preset = 'today'; // today | yesterday | all | custom
   String? _fromDate;
   String? _toDate;
   StreamSubscription<RealtimeEvent>? _sub;
   Timer? _debounce;
+  Timer? _liveTicker;
 
   @override
   void initState() {
     super.initState();
     _load();
+    _liveTicker = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) setState(() {});
+    });
     _sub = ref.read(socketServiceProvider).events.listen((evt) {
       if (_refreshEvents.contains(evt.name)) {
         _debounce?.cancel();
@@ -56,6 +67,7 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
 
   @override
   void dispose() {
+    _liveTicker?.cancel();
     _debounce?.cancel();
     _sub?.cancel();
     super.dispose();
@@ -90,13 +102,24 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
   Future<void> _load({bool silent = false}) async {
     if (!silent) setState(() => _loading = true);
     try {
-      final res = await ref.read(apiClientProvider).get('/waiters', query: _periodQuery);
+      final api = ref.read(apiClientProvider);
+      final results = await Future.wait([
+        api.get('/waiters', query: _periodQuery),
+        api.get('/sections'),
+        api.get('/tables'),
+        api.get('/orders'),
+      ]);
       if (mounted) {
+        final waitersRes = results[0];
         setState(() {
           _loading = false;
           _error = null;
-          _waiters = (res['waiters'] as List<dynamic>?) ?? [];
-          _totals = (res['totals'] as Map<String, dynamic>?) ?? {};
+          _waiters = (waitersRes['waiters'] as List<dynamic>?) ?? [];
+          _totals = (waitersRes['totals'] as Map<String, dynamic>?) ?? {};
+          _periodMeta = (waitersRes['period'] as Map<String, dynamic>?) ?? {};
+          _sections = (results[1]['sections'] as List<dynamic>?) ?? [];
+          _tables = (results[2]['tables'] as List<dynamic>?) ?? [];
+          _allOrders = (results[3]['orders'] as List<dynamic>?) ?? [];
         });
       }
     } catch (e) {
@@ -107,6 +130,39 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
         });
       }
     }
+  }
+
+  /// Computes per-order and per-waiter staff charge records using the same
+  /// `business_date` window returned by `GET /waiters`.
+  List<StaffEarningRecord> _computeChargeRecords({
+    required StaffPaymentState sp,
+    String? fromDate,
+    String? toDate,
+  }) {
+    final periodOrders = _allOrders.where((raw) {
+      if (raw is! Map<String, dynamic>) return false;
+      if (fromDate == null || toDate == null) return true;
+      final bDate = raw['business_date'] as String?;
+      if (bDate == null || bDate.isEmpty) return true;
+      return bDate.compareTo(fromDate) >= 0 && bDate.compareTo(toDate) <= 0;
+    }).toList();
+
+    final sessions = buildSessionsFromRmsOrders(
+      orders: periodOrders,
+      tables: _tables,
+      sections: _sections,
+    );
+    final now = DateTime.now();
+    return sessions
+        .map(
+          (s) => StaffPaymentCalculator.calculateForSession(
+            session: s,
+            sectionConfigs: sp.sectionConfigs,
+            overrides: sp.overrides,
+            now: now,
+          ),
+        )
+        .toList();
   }
 
   Future<void> _pickCustomRange() async {
@@ -285,12 +341,58 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
         initialPreset: _preset,
         initialFromDate: _fromDate,
         initialToDate: _toDate,
+        sections: _sections,
+        tables: _tables,
+        allOrders: _allOrders,
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final staffPayments = ref.watch(staffPaymentProvider);
+    final chargeRecords = _computeChargeRecords(
+      sp: staffPayments,
+      fromDate: _periodMeta['fromDate'] as String?,
+      toDate: _periodMeta['toDate'] as String?,
+    );
+    final clearedIds = staffPayments.clearedSessionIds;
+    final chargesByWaiter = <String, ({int time, int order, int total, int minutes, bool hasOverride, List<String> clearableIds, int clearableTotal})>{};
+    int totalChargesPaise = 0;
+    int totalTimeChargesPaise = 0;
+    int totalOrderChargesPaise = 0;
+    for (final r in chargeRecords) {
+      if (clearedIds.contains(r.sessionId)) continue;
+      totalChargesPaise += r.totalEarningsPaise;
+      totalTimeChargesPaise += r.timeEarningsPaise;
+      totalOrderChargesPaise += r.orderEarningsPaise;
+      final isClearable = r.isClosed && r.totalEarningsPaise > 0;
+      final prev = chargesByWaiter[r.waiterId];
+      if (prev == null) {
+        chargesByWaiter[r.waiterId] = (
+          time: r.timeEarningsPaise,
+          order: r.orderEarningsPaise,
+          total: r.totalEarningsPaise,
+          minutes: r.durationMinutes,
+          hasOverride: r.usedOverride,
+          clearableIds: isClearable ? [r.sessionId] : <String>[],
+          clearableTotal: isClearable ? r.totalEarningsPaise : 0,
+        );
+      } else {
+        chargesByWaiter[r.waiterId] = (
+          time: prev.time + r.timeEarningsPaise,
+          order: prev.order + r.orderEarningsPaise,
+          total: prev.total + r.totalEarningsPaise,
+          minutes: prev.minutes + r.durationMinutes,
+          hasOverride: prev.hasOverride || r.usedOverride,
+          clearableIds: isClearable ? [...prev.clearableIds, r.sessionId] : prev.clearableIds,
+          clearableTotal: prev.clearableTotal + (isClearable ? r.totalEarningsPaise : 0),
+        );
+      }
+    }
+    final hasAnyPayRule = staffPayments.sectionConfigs.values.any((c) => c.enabled) ||
+        staffPayments.overrides.isNotEmpty;
+
     final filtered = _waiters.where((w) {
       if (_search.trim().isEmpty) return true;
       final q = _search.trim().toLowerCase();
@@ -379,6 +481,17 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
                 style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontWeight: FontWeight.w600),
               ),
               const Spacer(),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  backgroundColor: Colors.white.withValues(alpha: 0.08),
+                  foregroundColor: Colors.white,
+                  side: BorderSide(color: Colors.white.withValues(alpha: 0.4), width: 1.1),
+                ),
+                onPressed: () => context.go('/reports?tab=staff'),
+                icon: const Icon(Icons.account_balance_wallet_outlined, size: 17),
+                label: const Text('Staff Earnings'),
+              ),
+              const SizedBox(width: 8),
               ElevatedButton.icon(
                 onPressed: () => _openWaiterForm(),
                 icon: const Icon(Icons.add, size: 18),
@@ -419,6 +532,14 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
                   value: formatPaise(totalAmount),
                   subtitle: settledAmount != totalAmount ? 'Settled ${formatPaise(settledAmount)}' : null,
                   accent: true,
+                ),
+                _SummaryChip(
+                  icon: Icons.account_balance_wallet_outlined,
+                  label: 'Staff Charges ($_periodLabel)',
+                  value: formatPaise(totalChargesPaise),
+                  subtitle: hasAnyPayRule
+                      ? 'Time ${formatPaise(totalTimeChargesPaise)} · Orders ${formatPaise(totalOrderChargesPaise)}'
+                      : 'Configure in Section settings',
                 ),
               ],
             ),
@@ -472,6 +593,19 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
                               final amountSub = waiterAmount > 0 && waiterSettled != waiterAmount
                                   ? 'Paid ${formatPaise(waiterSettled)}'
                                   : _periodLabel;
+                              final waiterId = waiter['id'] as String;
+                              final charge = chargesByWaiter[waiterId] ??
+                                  (
+                                    time: 0,
+                                    order: 0,
+                                    total: 0,
+                                    minutes: 0,
+                                    hasOverride: false,
+                                    clearableIds: <String>[],
+                                    clearableTotal: 0,
+                                  );
+                              final waiterHasOverride = charge.hasOverride ||
+                                  staffPayments.overrides.any((o) => o.waiterId == waiterId);
 
                               return SizedBox(
                                 width: 390,
@@ -566,6 +700,135 @@ class _WaitersScreenState extends ConsumerState<WaitersScreen> {
                                                   sublabel: dishSub,
                                                 ),
                                               ),
+                                            ],
+                                          ),
+                                        ),
+                                        const SizedBox(height: 10),
+                                        // Waiter Order-Taking & Occupancy Charges
+                                        Container(
+                                          width: double.infinity,
+                                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                                          decoration: BoxDecoration(
+                                            color: charge.total > 0 ? AppColors.billingBg.withValues(alpha: 0.55) : AppColors.background,
+                                            borderRadius: BorderRadius.circular(10),
+                                            border: Border.all(
+                                              color: charge.total > 0 ? AppColors.billingBorder : AppColors.border,
+                                            ),
+                                          ),
+                                          child: Row(
+                                            children: [
+                                              Icon(
+                                                Icons.account_balance_wallet_outlined,
+                                                size: 16,
+                                                color: charge.total > 0 ? AppColors.billingFg : AppColors.textSecondary,
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Expanded(
+                                                child: Column(
+                                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                                  children: [
+                                                    Row(
+                                                      children: [
+                                                        Text(
+                                                          'STAFF CHARGES · ${_periodLabel.toUpperCase()}',
+                                                          style: TextStyle(
+                                                            fontSize: 9.5,
+                                                            fontWeight: FontWeight.w700,
+                                                            letterSpacing: 0.4,
+                                                            color: charge.total > 0 ? AppColors.billingFg : AppColors.textSecondary,
+                                                          ),
+                                                        ),
+                                                        if (waiterHasOverride) ...[
+                                                          const SizedBox(width: 6),
+                                                          Container(
+                                                            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                                            decoration: BoxDecoration(
+                                                              color: AppColors.reservedBg,
+                                                              borderRadius: BorderRadius.circular(999),
+                                                            ),
+                                                            child: const Text(
+                                                              'Override',
+                                                              style: TextStyle(
+                                                                fontSize: 9.5,
+                                                                fontWeight: FontWeight.w700,
+                                                                color: AppColors.reservedFg,
+                                                              ),
+                                                            ),
+                                                          ),
+                                                        ],
+                                                      ],
+                                                    ),
+                                                    const SizedBox(height: 2),
+                                                    Text(
+                                                      hasAnyPayRule
+                                                          ? 'Time ${formatPaise(charge.time)} · Orders ${formatPaise(charge.order)}${charge.minutes > 0 ? ' · ${formatOccupancyDuration(charge.minutes)}' : ''}'
+                                                          : 'No section payment rule set yet',
+                                                      style: const TextStyle(fontSize: 11, color: AppColors.textSecondary),
+                                                      overflow: TextOverflow.ellipsis,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Text(
+                                                formatPaise(charge.total),
+                                                style: TextStyle(
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w800,
+                                                  color: charge.total > 0 ? AppColors.billingFg : AppColors.textPrimary,
+                                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                                ),
+                                              ),
+                                              if (charge.clearableIds.isNotEmpty) ...[
+                                                const SizedBox(width: 8),
+                                                OutlinedButton(
+                                                  style: OutlinedButton.styleFrom(
+                                                    minimumSize: const Size(0, 30),
+                                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                                    foregroundColor: AppColors.billingFg,
+                                                    backgroundColor: AppColors.surface,
+                                                    side: const BorderSide(color: AppColors.billingBorder),
+                                                    textStyle: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                                                  ),
+                                                  onPressed: () async {
+                                                    final ok = await showDialog<bool>(
+                                                      context: context,
+                                                      builder: (dCtx) => AlertDialog(
+                                                        title: Text('Clear Charges · ${waiter['full_name']}'),
+                                                        content: Text(
+                                                          'Clear ${formatPaise(charge.clearableTotal)} from ${charge.clearableIds.length} settled table(s)?\nNew orders will start fresh at ₹0.',
+                                                        ),
+                                                        actions: [
+                                                          TextButton(
+                                                            onPressed: () => Navigator.pop(dCtx, false),
+                                                            child: const Text('Cancel'),
+                                                          ),
+                                                          ElevatedButton(
+                                                            style: ElevatedButton.styleFrom(
+                                                              backgroundColor: AppColors.success,
+                                                              foregroundColor: Colors.white,
+                                                            ),
+                                                            onPressed: () => Navigator.pop(dCtx, true),
+                                                            child: const Text('Clear Charges'),
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    );
+                                                    if (ok == true) {
+                                                      await ref
+                                                          .read(staffPaymentProvider.notifier)
+                                                          .clearSessionCharges(charge.clearableIds);
+                                                      if (mounted) {
+                                                        showAppToast(
+                                                          context,
+                                                          'Cleared ${formatPaise(charge.clearableTotal)} for ${waiter['full_name']}',
+                                                        );
+                                                      }
+                                                    }
+                                                  },
+                                                  child: const Text('Clear'),
+                                                ),
+                                              ],
                                             ],
                                           ),
                                         ),
@@ -884,12 +1147,18 @@ class _WaiterDetailsDialog extends ConsumerStatefulWidget {
     required this.initialPreset,
     this.initialFromDate,
     this.initialToDate,
+    this.sections = const [],
+    this.tables = const [],
+    this.allOrders = const [],
   });
 
   final Map<String, dynamic> waiter;
   final String initialPreset;
   final String? initialFromDate;
   final String? initialToDate;
+  final List<dynamic> sections;
+  final List<dynamic> tables;
+  final List<dynamic> allOrders;
 
   @override
   ConsumerState<_WaiterDetailsDialog> createState() => _WaiterDetailsDialogState();
@@ -999,6 +1268,7 @@ class _WaiterDetailsDialogState extends ConsumerState<_WaiterDetailsDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final staffPayments = ref.watch(staffPaymentProvider);
     final orderCount = (_stats['order_count'] as num?)?.toInt() ?? 0;
     final liveCount = (_stats['live_order_count'] as num?)?.toInt() ?? 0;
     final settledCount = (_stats['settled_order_count'] as num?)?.toInt() ?? 0;
@@ -1007,6 +1277,48 @@ class _WaiterDetailsDialogState extends ConsumerState<_WaiterDetailsDialog> {
     final uniqueDishCount = (_stats['unique_dish_count'] as num?)?.toInt() ?? 0;
     final totalAmount = (_stats['total_amount'] as num?)?.toInt() ?? 0;
     final avgOrder = (_stats['average_order_value'] as num?)?.toInt() ?? 0;
+
+    // Map each summary order ID to its calculated staff charge record.
+    final fullOrderById = <String, Map<String, dynamic>>{};
+    for (final raw in widget.allOrders) {
+      if (raw is Map<String, dynamic>) {
+        final oid = raw['id'] as String?;
+        if (oid != null) fullOrderById[oid] = raw;
+      }
+    }
+    final summaryOrderIds = _orders
+        .map((o) => (o as Map<String, dynamic>)['id'] as String?)
+        .whereType<String>()
+        .toList();
+    final matchedFullOrders = summaryOrderIds
+        .map((id) => fullOrderById[id])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+    final dialogSessions = buildSessionsFromRmsOrders(
+      orders: matchedFullOrders,
+      tables: widget.tables,
+      sections: widget.sections,
+    );
+    final now = DateTime.now();
+    final chargeByOrderId = <String, StaffEarningRecord>{};
+    int waiterChargeTotal = 0;
+    int waiterTimeCharge = 0;
+    int waiterOrderCharge = 0;
+    for (final s in dialogSessions) {
+      final rec = StaffPaymentCalculator.calculateForSession(
+        session: s,
+        sectionConfigs: staffPayments.sectionConfigs,
+        overrides: staffPayments.overrides,
+        now: now,
+      );
+      final keyId = s.orderIds.isNotEmpty
+          ? s.orderIds.first
+          : (s.cancelledOrderIds.isNotEmpty ? s.cancelledOrderIds.first : s.id);
+      chargeByOrderId[keyId] = rec;
+      waiterChargeTotal += rec.totalEarningsPaise;
+      waiterTimeCharge += rec.timeEarningsPaise;
+      waiterOrderCharge += rec.orderEarningsPaise;
+    }
 
     final filteredDishes = _dishes.where((d) {
       if (_dishSearch.trim().isEmpty) return true;
@@ -1124,6 +1436,12 @@ class _WaiterDetailsDialogState extends ConsumerState<_WaiterDetailsDialog> {
                         label: 'Avg Order',
                         value: formatPaise(avgOrder),
                       ),
+                      _SummaryChip(
+                        icon: Icons.account_balance_wallet_outlined,
+                        label: 'Staff Charges',
+                        value: formatPaise(waiterChargeTotal),
+                        subtitle: 'Time ${formatPaise(waiterTimeCharge)} · Orders ${formatPaise(waiterOrderCharge)}',
+                      ),
                     ],
                   ),
                 ),
@@ -1240,6 +1558,8 @@ class _WaiterDetailsDialogState extends ConsumerState<_WaiterDetailsDialog> {
                                 final oTotal = (o['grand_total'] as num?)?.toInt() ?? 0;
                                 final billNumber = o['bill_number'] as String?;
                                 final status = (o['status'] as String?) ?? 'OPEN';
+                                final orderId = o['id'] as String?;
+                                final chargeRec = orderId != null ? chargeByOrderId[orderId] : null;
 
                                 return Card(
                                   shape: RoundedRectangleBorder(
@@ -1259,6 +1579,40 @@ class _WaiterDetailsDialogState extends ConsumerState<_WaiterDetailsDialog> {
                                         ),
                                         const SizedBox(width: 8),
                                         _orderStatusPill(status),
+                                        if (chargeRec != null) ...[
+                                          const SizedBox(width: 8),
+                                          Tooltip(
+                                            message: status.toUpperCase() == 'CANCELLED'
+                                                ? 'Cancelled orders do not count toward staff payment'
+                                                : '${chargeRec.sectionName} · ${formatOccupancyDuration(chargeRec.durationMinutes)}\nTime: ${formatPaise(chargeRec.timeEarningsPaise)} · Order: ${formatPaise(chargeRec.orderEarningsPaise)}\n${chargeRec.appliedConfig.detailedSummary}${chargeRec.usedOverride ? ' (Override)' : ''}',
+                                            child: Container(
+                                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                                              decoration: BoxDecoration(
+                                                color: status.toUpperCase() == 'CANCELLED'
+                                                    ? AppColors.availableBg
+                                                    : AppColors.billingBg,
+                                                borderRadius: BorderRadius.circular(999),
+                                                border: Border.all(
+                                                  color: status.toUpperCase() == 'CANCELLED'
+                                                      ? AppColors.border
+                                                      : AppColors.billingBorder,
+                                                ),
+                                              ),
+                                              child: Text(
+                                                status.toUpperCase() == 'CANCELLED'
+                                                    ? 'Charge ₹0'
+                                                    : 'Charge ${formatPaise(chargeRec.totalEarningsPaise)}',
+                                                style: TextStyle(
+                                                  fontSize: 11,
+                                                  fontWeight: FontWeight.w700,
+                                                  color: status.toUpperCase() == 'CANCELLED'
+                                                      ? AppColors.textSecondary
+                                                      : AppColors.billingFg,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                         const Spacer(),
                                         Text(
                                           formatPaise(oTotal),

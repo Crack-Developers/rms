@@ -625,4 +625,121 @@ describe('CampBee RMS End-to-End API & DB Workflows', () => {
     expect(closePaid.statusCode).toBe(200);
     expect(closePaid.json().order.status).toBe('SETTLED');
   });
+
+  it('allows cancelling pre-KOT orders/lines without a reason, and requires a reason post-KOT', async () => {
+    const deskAuth = { authorization: `Bearer ${deskToken}` };
+    const tables = (await server.app.inject({ method: 'GET', url: '/tables', headers: deskAuth })).json().tables;
+    const availTable = tables.find((t: { status: string }) => t.status === 'AVAILABLE');
+    const dishes = (await server.app.inject({ method: 'GET', url: '/dishes', headers: deskAuth })).json().dishes;
+    const dish = dishes[0];
+    const portion = dish.portions[0];
+
+    // 1. Pre-KOT order cancel WITHOUT reason succeeds
+    const preKotOrd = await server.app.inject({
+      method: 'POST',
+      url: '/orders',
+      headers: deskAuth,
+      payload: {
+        tableId: availTable.id,
+        serviceType: 'DINE_IN',
+        guestCount: 2,
+        lines: [{ dishId: dish.id, dishPortionId: portion.id, quantity: 1 }],
+      },
+    });
+    expect(preKotOrd.statusCode).toBe(201);
+    const preKotOrderId = preKotOrd.json().order.id;
+    const cancelPreKot = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${preKotOrderId}/cancel`,
+      headers: deskAuth,
+      payload: {},
+    });
+    expect(cancelPreKot.statusCode).toBe(200);
+    expect(cancelPreKot.json().order.status).toBe('CANCELLED');
+    expect(cancelPreKot.json().order.cancelled_reason).toBeNull();
+
+    // 2. Pre-KOT line cancel via /order-lines/:id/cancel WITHOUT reason succeeds
+    const preKotLineOrd = await server.app.inject({
+      method: 'POST',
+      url: '/orders',
+      headers: deskAuth,
+      payload: {
+        tableId: availTable.id,
+        serviceType: 'DINE_IN',
+        guestCount: 2,
+        lines: [{ dishId: dish.id, dishPortionId: portion.id, quantity: 1 }],
+      },
+    });
+    const preLineOrderId = preKotLineOrd.json().order.id;
+    const preLineId = preKotLineOrd.json().lines[0].id;
+    const cancelPreLine = await server.app.inject({
+      method: 'POST',
+      url: `/order-lines/${preLineId}/cancel`,
+      headers: deskAuth,
+      payload: { quantity: 1 },
+    });
+    expect(cancelPreLine.statusCode).toBe(200);
+    await server.app.inject({
+      method: 'POST',
+      url: `/orders/${preLineOrderId}/cancel`,
+      headers: deskAuth,
+      payload: {},
+    });
+
+    // 3. Post-KOT order cancel & line cancel REQUIRE reason (min 2 chars)
+    const postKotOrd = await server.app.inject({
+      method: 'POST',
+      url: '/orders',
+      headers: deskAuth,
+      payload: {
+        tableId: availTable.id,
+        serviceType: 'DINE_IN',
+        guestCount: 2,
+        lines: [{ dishId: dish.id, dishPortionId: portion.id, quantity: 2 }],
+      },
+    });
+    const postOrderId = postKotOrd.json().order.id;
+    const postLineId = postKotOrd.json().lines[0].id;
+    const fireRes = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${postOrderId}/fire`,
+      headers: deskAuth,
+      payload: {},
+    });
+    expect(fireRes.statusCode).toBe(201);
+
+    const cancelLineNoReason = await server.app.inject({
+      method: 'POST',
+      url: `/order-lines/${postLineId}/cancel`,
+      headers: deskAuth,
+      payload: { quantity: 1 },
+    });
+    expect(cancelLineNoReason.statusCode).toBe(400);
+
+    const cancelOrdNoReason = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${postOrderId}/cancel`,
+      headers: deskAuth,
+      payload: {},
+    });
+    expect(cancelOrdNoReason.statusCode).toBe(400);
+
+    const cancelOrdShortReason = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${postOrderId}/cancel`,
+      headers: deskAuth,
+      payload: { reason: 'x' },
+    });
+    expect(cancelOrdShortReason.statusCode).toBe(400);
+
+    const cancelOrdWithReason = await server.app.inject({
+      method: 'POST',
+      url: `/orders/${postOrderId}/cancel`,
+      headers: deskAuth,
+      payload: { reason: 'Guest walked out' },
+    });
+    expect(cancelOrdWithReason.statusCode).toBe(200);
+    expect(cancelOrdWithReason.json().order.status).toBe('CANCELLED');
+    expect(cancelOrdWithReason.json().order.cancelled_reason).toBe('Guest walked out');
+  });
 });

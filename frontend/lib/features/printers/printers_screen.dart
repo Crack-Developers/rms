@@ -96,23 +96,33 @@ class _PrintersScreenState extends ConsumerState<PrintersScreen> with SingleTick
     }
   }
 
-  Future<void> _openAddPrinterDialog({required String connectionType, String? prefillName, String? prefillUsb}) async {
-    final nameCtrl = TextEditingController(text: prefillName ?? '');
-    final usbCtrl = TextEditingController(text: prefillUsb ?? '');
-    final ipCtrl = TextEditingController();
-    final portCtrl = TextEditingController(text: '9100');
-    String role = 'KOT_AND_BILL';
-    int paperWidth = 80;
-    bool defKot = false;
-    bool defBill = false;
-    final selectedCats = <String>{};
-    final selectedSecs = <String>{};
+  Future<void> _openAddPrinterDialog({
+    required String connectionType,
+    Map<String, dynamic>? existing,
+    String? prefillName,
+    String? prefillUsb,
+  }) async {
+    final isEdit = existing != null;
+    final nameCtrl = TextEditingController(text: (existing?['name'] as String?) ?? prefillName ?? '');
+    final usbCtrl = TextEditingController(text: (existing?['usb_identifier'] as String?) ?? prefillUsb ?? '');
+    final ipCtrl = TextEditingController(text: (existing?['ip_address'] as String?) ?? '');
+    final portCtrl = TextEditingController(text: existing?['port'] != null ? '${existing!['port']}' : '9100');
+    String role = (existing?['role'] as String?) ?? 'KOT_AND_BILL';
+    int paperWidth = (existing?['paper_width_mm'] as int?) ?? 80;
+    bool defKot = existing?['is_default_kot'] == 1;
+    bool defBill = existing?['is_default_bill'] == 1;
+    final selectedCats = <String>{
+      ...((existing?['categoryIds'] as List<dynamic>?)?.map((e) => e.toString()) ?? const <String>[]),
+    };
+    final selectedSecs = <String>{
+      ...((existing?['sectionIds'] as List<dynamic>?)?.map((e) => e.toString()) ?? const <String>[]),
+    };
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
-          title: Text('Add $connectionType Printer'),
+          title: Text(isEdit ? 'Edit $connectionType Printer' : 'Add $connectionType Printer'),
           content: SizedBox(
             width: 460,
             child: SingleChildScrollView(
@@ -150,12 +160,12 @@ class _PrintersScreenState extends ConsumerState<PrintersScreen> with SingleTick
                       const SizedBox(width: 10),
                       Expanded(
                         child: DropdownButtonFormField<int>(
-                          value: paperWidth,
+                          value: [58, 76, 80].contains(paperWidth) ? paperWidth : 80,
                           decoration: const InputDecoration(labelText: 'Paper Width'),
                           items: const [
-                            DropdownMenuItem(value: 58, child: Text('58 mm')),
-                            DropdownMenuItem(value: 76, child: Text('76 mm')),
-                            DropdownMenuItem(value: 80, child: Text('80 mm')),
+                            DropdownMenuItem(value: 58, child: Text('58 mm (26 cols)')),
+                            DropdownMenuItem(value: 76, child: Text('76 mm (30 cols)')),
+                            DropdownMenuItem(value: 80, child: Text('80 mm (32 cols)')),
                           ],
                           onChanged: (v) => setS(() => paperWidth = v ?? 80),
                         ),
@@ -218,7 +228,7 @@ class _PrintersScreenState extends ConsumerState<PrintersScreen> with SingleTick
             ElevatedButton(
               onPressed: () async {
                 try {
-                  await ref.read(apiClientProvider).post('/printers', data: {
+                  final payload = {
                     'name': nameCtrl.text.trim(),
                     'connectionType': connectionType,
                     'usbIdentifier': connectionType == 'USB' ? usbCtrl.text.trim() : null,
@@ -230,13 +240,18 @@ class _PrintersScreenState extends ConsumerState<PrintersScreen> with SingleTick
                     'isDefaultBill': defBill,
                     'categoryIds': selectedCats.toList(),
                     'sectionIds': selectedSecs.toList(),
-                  });
+                  };
+                  if (isEdit) {
+                    await ref.read(apiClientProvider).patch('/printers/${existing['id']}', data: payload);
+                  } else {
+                    await ref.read(apiClientProvider).post('/printers', data: payload);
+                  }
                   if (ctx.mounted) Navigator.pop(ctx, true);
                 } catch (e) {
                   if (ctx.mounted) showAppToast(ctx, e.toString(), isError: true);
                 }
               },
-              child: const Text('Save Printer'),
+              child: Text(isEdit ? 'Save Changes' : 'Save Printer'),
             ),
           ],
         ),
@@ -585,8 +600,17 @@ class _PrintersScreenState extends ConsumerState<PrintersScreen> with SingleTick
               },
               child: const Text('Test Print'),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 4),
             IconButton(
+              tooltip: 'Edit printer & paper width',
+              icon: const Icon(Icons.edit_outlined, color: AppColors.textSecondary),
+              onPressed: () => _openAddPrinterDialog(
+                connectionType: (p['connection_type'] as String?) ?? 'USB',
+                existing: p,
+              ),
+            ),
+            IconButton(
+              tooltip: 'Remove printer',
               icon: const Icon(Icons.delete_outline, color: AppColors.danger),
               onPressed: () async {
                 final ok = await confirmDestructiveDialog(

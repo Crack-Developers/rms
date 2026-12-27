@@ -291,20 +291,6 @@ class ServiceRepository {
     return BillRecord.fromJson(Map<String, dynamic>.from(res['bill'] as Map));
   }
 
-  Future<({bool queued, String? jobId, String? printerId})> printBill(
-    String billId, {
-    bool isReprint = false,
-  }) async {
-    final res = await _client.post('/bills/$billId/print', data: {
-      if (isReprint && !_isRmsNode) 'is_reprint': true,
-    });
-    return (
-      queued: res['queued'] == true || res['queued'] == 1 || res['ok'] == true,
-      jobId: (res['job_id'] as String?) ?? (res['jobId'] as String?),
-      printerId: res['printer_id'] as String?,
-    );
-  }
-
   Future<BillRecord> settleBill(
     String billId,
     List<({String method, int amount, String? reference})> tenders,

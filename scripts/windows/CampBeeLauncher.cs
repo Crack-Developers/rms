@@ -185,6 +185,7 @@ namespace CampBeeLauncher
                     }
 
                     string serverUrl = "http://127.0.0.1:" + activePort;
+                    EnsureFirewallRule(nodeExe, dataDir);
                     var appPsi = new ProcessStartInfo
                     {
                         FileName = appExe,
@@ -236,6 +237,87 @@ namespace CampBeeLauncher
             }
 
             return 0;
+        }
+
+        // Best-effort one-time Windows Firewall setup for portable ZIP installs.
+        // The Inno Setup installer adds these rules automatically during setup.
+        private static void EnsureFirewallRule(string nodeExe, string dataDir)
+        {
+            try
+            {
+                string marker = Path.Combine(dataDir, ".firewall-prompted");
+                if (HasFirewallRule("CampBee RMS Backend") || HasFirewallRule("CampBee RMS Backend (TCP 3001)"))
+                {
+                    return;
+                }
+                if (File.Exists(marker))
+                {
+                    return;
+                }
+                File.WriteAllText(marker, DateTime.UtcNow.ToString("o"));
+
+                var choice = MessageBox.Show(
+                    "Allow waiter phones on your restaurant Wi-Fi to connect to CampBee RMS?\n\n" +
+                    "Click Yes to automatically add the Windows Firewall rule for ports 3001 and 3011-3020 (recommended).",
+                    "CampBee RMS — Wi-Fi Setup",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (choice != DialogResult.Yes)
+                {
+                    return;
+                }
+
+                string cmd = "/c netsh advfirewall firewall delete rule name=\"CampBee RMS Backend\" >nul 2>&1"
+                    + " & netsh advfirewall firewall add rule name=\"CampBee RMS Backend\" dir=in action=allow protocol=TCP localport=3001,3011-3020 profile=any"
+                    + " & netsh advfirewall firewall delete rule name=\"CampBee RMS Node Runtime\" >nul 2>&1"
+                    + " & netsh advfirewall firewall add rule name=\"CampBee RMS Node Runtime\" dir=in action=allow program=\"" + nodeExe + "\" profile=any";
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = cmd,
+                    Verb = "runas",
+                    UseShellExecute = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(15000);
+                }
+            }
+            catch
+            {
+                // Never block desktop POS startup if UAC is canceled or unavailable.
+            }
+        }
+
+        private static bool HasFirewallRule(string ruleName)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "netsh.exe",
+                    Arguments = "advfirewall firewall show rule name=\"" + ruleName + "\"",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    p.WaitForExit(3000);
+                    return p.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // Returns: 1 = CampBee RMS healthy, 2 = foreign/older server responding on port, 0 = nothing listening

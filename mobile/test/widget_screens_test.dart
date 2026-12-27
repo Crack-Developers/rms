@@ -267,13 +267,6 @@ class _FakeOrderController extends StateNotifier<OrderViewState>
       state.order!;
 
   @override
-  Future<({String? jobId, String? printerId, bool queued})> printBill({
-    required String billId,
-    bool isReprint = false,
-  }) async =>
-      (queued: true, jobId: null, printerId: null);
-
-  @override
   Future<void> refreshOrder() async {}
 
   @override
@@ -287,6 +280,9 @@ class _FakeOrderController extends StateNotifier<OrderViewState>
 
   @override
   Future<void> removeLine(OrderLine line) async {}
+
+  @override
+  void selectItemType(String itemType) {}
 
   @override
   void selectCategory(String? catId) {}

@@ -12,7 +12,7 @@ import { type BillNumberPeriod, computeBusinessDate, nowIso } from '../../common
 import { createAuthMiddleware, resolveBranchId } from '../../middleware/auth.js';
 import type { RealtimeHub } from '../../realtime/socket.js';
 import { formatBillReceiptText, type PrintingService } from '../printing/printing.service.js';
-import { deductCookedStockForOrder } from '../stock/stock.service.js';
+import { deductStockForOrder } from '../stock/stock.service.js';
 
 export function rebuildDailyAggregatesForDate(db: SqliteDb, branchId: string, businessDate: string): void {
   const ts = nowIso();
@@ -245,25 +245,37 @@ export function registerBillingRoutes(
     return { bill, taxLines, payments, items };
   }
 
-  function buildReceiptTextForBill(billId: string, branchId: string): string {
+  function resolvePaperWidthForPrinter(branchId: string, printerId: string | null | undefined, fallbackMm?: number): number {
+    if (printerId) {
+      const p = db
+        .prepare('SELECT paper_width_mm FROM printers WHERE id = ? AND branch_id = ? AND deleted_at IS NULL')
+        .get(printerId, branchId) as { paper_width_mm: number } | undefined;
+      if (p?.paper_width_mm) return p.paper_width_mm;
+    }
+    return fallbackMm ?? 80;
+  }
+
+  function buildReceiptTextForBill(billId: string, branchId: string, targetPrinterId?: string | null): string {
     const detail = loadBillDetail(billId, branchId);
     const b = detail.bill;
     const branch = db.prepare('SELECT * FROM branches WHERE id = ?').get(branchId) as Record<string, unknown>;
     const settings = db.prepare('SELECT * FROM branch_settings WHERE branch_id = ?').get(branchId) as Record<string, unknown>;
+    const resolvedPrinterId = targetPrinterId ?? (b.printer_id as string | null) ?? printingService.resolveBillPrinterId(branchId, null);
+    const paperWidthMm = resolvePaperWidthForPrinter(branchId, resolvedPrinterId, (settings.paper_width_mm as number) ?? 80);
 
     return formatBillReceiptText({
       tradingName: (settings.restaurant_name as string | null) || (branch.name as string),
       tagline: settings.header_line as string | null,
       address: branch.address as string | null,
       phone: branch.phone as string | null,
-      gstin: branch.gstin as string | null,
+      gstin: Boolean(settings.gst_enabled ?? 1) ? (branch.gstin as string | null) : null,
       footerMessage: (settings.footer_message as string | null) || 'Thank you. Please visit again.',
       billNumber: (b.bill_number as string | null) ?? null,
       isSaved: Boolean(b.is_saved),
       tableNumber: (b.table_number as string | null) ?? null,
       orderNumber: b.order_number as string,
       generatedAt: b.generated_at as string,
-      paperWidthMm: (settings.paper_width_mm as number) ?? 80,
+      paperWidthMm,
       items: (detail.items as Array<Record<string, unknown>>).map((i) => ({
         dishName: i.dish_name as string,
         portionName: i.portion_name as string,
@@ -382,6 +394,7 @@ export function registerBillingRoutes(
 
       const branch = db.prepare('SELECT code FROM branches WHERE id = ?').get(branchId) as { code: string };
       const settings = db.prepare('SELECT * FROM branch_settings WHERE branch_id = ?').get(branchId) as {
+        gst_enabled?: number;
         tax_inclusive: number;
         round_grand_total: number;
         business_day_start: string;
@@ -398,6 +411,7 @@ export function registerBillingRoutes(
         lines: lines.map((l) => ({ billableTotal: l.billable_total, taxRate: l.tax_rate })),
         discountType,
         discountValue,
+        gstEnabled: Boolean(settings.gst_enabled ?? 1),
         taxInclusive: Boolean(settings.tax_inclusive),
         roundGrandTotal: Boolean(settings.round_grand_total),
       });
@@ -527,24 +541,10 @@ export function registerBillingRoutes(
         ipAddress: request.ip,
       });
 
-      if (body.autoPrint && !body.saveOnly) {
-        const text = buildReceiptTextForBill(billId, branchId);
-        printingService.enqueuePrintJob({
-          branchId,
-          printerId,
-          jobType: 'BILL',
-          refId: billId,
-          payload: text,
-          requestedBy: request.actor!.userId,
-        });
-      }
-
+      // Never print before payment — bills start UNPAID and may only be printed once PAID.
       return { ...detail, tableId: order.table_id as string | null };
     });
 
-    if (body.autoPrint && !body.saveOnly) {
-      void printingService.processQueueTick();
-    }
     realtime.emitBranch(branchId, 'bill:generated', result);
     if (result.tableId && !body.saveOnly) {
       realtime.emitBranch(branchId, 'table:status_changed', { tableId: result.tableId, status: 'BILLING' });
@@ -583,12 +583,15 @@ export function registerBillingRoutes(
     const branchId = resolveBranchId(db, request.actor);
     const { id: billId } = z.object({ id: z.string().uuid() }).parse(request.params);
     const bill = db.prepare('SELECT * FROM bills WHERE id = ? AND branch_id = ?').get(billId, branchId) as
-      | { id: string; printer_id: string | null }
+      | { id: string; printer_id: string | null; status: string }
       | undefined;
     if (!bill) throw new NotFoundError('Bill not found');
+    if (!['PAID', 'PARTIALLY_REFUNDED', 'REFUNDED'].includes(bill.status)) {
+      throw new ConflictError('Bill must be paid (Cash / UPI / Card) before printing');
+    }
 
-    const text = buildReceiptTextForBill(billId, branchId);
     const printerId = bill.printer_id ?? printingService.resolveBillPrinterId(branchId, null);
+    const text = buildReceiptTextForBill(billId, branchId, printerId);
     const jobId = printingService.enqueuePrintJob({
       branchId,
       printerId,
@@ -722,7 +725,7 @@ export function registerBillingRoutes(
         "UPDATE orders SET status = 'SETTLED', settled_at = ?, closed_at = ?, updated_at = ?, sync_version = sync_version + 1 WHERE id = ?"
       ).run(ts, ts, ts, bill.order_id);
 
-      const stockDeduction = deductCookedStockForOrder(db, {
+      const stockDeduction = deductStockForOrder(db, {
         branchId,
         orderId: bill.order_id as string,
         billId,
@@ -764,6 +767,7 @@ export function registerBillingRoutes(
         waiterMarkedPaid: false,
         stockWarnings: stockDeduction.warnings,
         stockDeductionCount: stockDeduction.deductions,
+        stockTypes: stockDeduction.stockTypes,
         ...detail,
         tableId: order.table_id as string | null,
       };
@@ -776,7 +780,7 @@ export function registerBillingRoutes(
       if ('stockDeductionCount' in result && result.stockDeductionCount && result.stockDeductionCount > 0) {
         realtime.emitBranch(branchId, 'inventory:changed', {
           branchId,
-          stockType: 'COOKED',
+          stockTypes: 'stockTypes' in result ? result.stockTypes : ['COOKED'],
           warnings: result.stockWarnings,
         });
       }

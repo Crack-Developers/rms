@@ -230,7 +230,15 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
       final res = await showLineReasonSheet(context, line: line);
       if (res == null) return;
       try {
-        await ref.read(orderControllerProvider.notifier).removeLine(line);
+        final notifier = ref.read(orderControllerProvider.notifier);
+        if (res.quantity < line.quantity) {
+          await notifier.updateLine(
+            line: line,
+            quantity: line.quantity - res.quantity,
+          );
+        } else {
+          await notifier.removeLine(line);
+        }
       } catch (e) {
         // Handle race condition: line may have been fired concurrently
         if (!mounted) return;
@@ -250,12 +258,12 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
     }
 
     final res = await showLineReasonSheet(context, line: line);
-    if (res == null || res.reason == null) return;
+    if (res == null || res.reason == null || res.reason!.trim().length < 2) return;
     try {
       await ref.read(orderControllerProvider.notifier).cancelLine(
             line: line,
             quantity: res.quantity,
-            reason: res.reason!,
+            reason: res.reason!.trim(),
           );
     } catch (e) {
       if (!mounted) return;
@@ -432,7 +440,6 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
             ? () => setState(() => _showCartMobile = true)
             : null,
         onFireKot: _fireKot,
-        onBillAction: () => showPrintBillSheet(context, ref, order, state.bill),
       ),
     );
   }
@@ -440,6 +447,8 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
   Widget _buildMenuPane(OrderViewState state) {
     final ctrl = ref.read(orderControllerProvider.notifier);
     final dishes = state.filteredDishes;
+    final visibleCats = state.filteredCategories;
+    final isBottleTab = state.selectedItemType == 'BOTTLE';
 
     return Column(
       children: [
@@ -447,13 +456,32 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
           color: CampeePalette.surface,
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // Food vs Bottles switcher (separate categories & items)
+              SegmentedButton<String>(
+                segments: [
+                  ButtonSegment(
+                    value: 'FOOD',
+                    icon: const Icon(Icons.restaurant_menu_rounded, size: 17),
+                    label: Text('Food (${state.foodCount})'),
+                  ),
+                  ButtonSegment(
+                    value: 'BOTTLE',
+                    icon: const Icon(Icons.liquor_rounded, size: 17),
+                    label: Text('Bottles (${state.bottleCount})'),
+                  ),
+                ],
+                selected: {state.selectedItemType},
+                onSelectionChanged: (s) => ctrl.selectItemType(s.first),
+              ),
+              const SizedBox(height: 10),
               TextField(
                 controller: _searchCtrl,
                 onChanged: ctrl.setMenuSearch,
                 style: const TextStyle(fontSize: 16.5),
                 decoration: InputDecoration(
-                  hintText: 'Search dishes',
+                  hintText: isBottleTab ? 'Search bottles & drinks' : 'Search food dishes',
                   prefixIcon: const Icon(Icons.search, size: 24),
                   suffixIcon: state.menuSearch.isNotEmpty
                       ? IconButton(
@@ -466,7 +494,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
                       : null,
                 ),
               ),
-              if (state.categories.isNotEmpty) ...[
+              if (visibleCats.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 SizedBox(
                   height: 46,
@@ -481,7 +509,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
                           onSelected: (_) => ctrl.selectCategory(null),
                         ),
                       ),
-                      ...state.categories.map(
+                      ...visibleCats.map(
                         (c) => Padding(
                           padding: const EdgeInsets.only(right: 8),
                           child: ChoiceChip(
@@ -501,10 +529,10 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
         const Divider(height: 1),
         Expanded(
           child: dishes.isEmpty
-              ? const Center(
+              ? Center(
                   child: Text(
-                    'No dishes match.',
-                    style: TextStyle(fontSize: 16, color: CampeePalette.textSecondary),
+                    isBottleTab ? 'No bottles match.' : 'No food dishes match.',
+                    style: const TextStyle(fontSize: 16, color: CampeePalette.textSecondary),
                   ),
                 )
               : ListView.separated(
@@ -852,13 +880,6 @@ class _BillPanel extends ConsumerWidget {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  ElevatedButton.icon(
-                    onPressed: isBusy
-                        ? null
-                        : () => showPrintBillSheet(context, ref, order, b),
-                    icon: const Icon(Icons.receipt_long_rounded, size: 18),
-                    label: Text(hasActiveBill ? 'PRINT RECEIPT' : 'BILL THIS ORDER'),
-                  ),
                   if (!hasActiveBill || !b.isPaid)
                     OutlinedButton.icon(
                       onPressed: isBusy
@@ -941,7 +962,6 @@ class _FireBar extends StatelessWidget {
     required this.isBusy,
     this.onReviewCart,
     required this.onFireKot,
-    required this.onBillAction,
   });
 
   final OrderRecord order;
@@ -950,7 +970,6 @@ class _FireBar extends StatelessWidget {
   final bool isBusy;
   final VoidCallback? onReviewCart;
   final VoidCallback onFireKot;
-  final VoidCallback onBillAction;
 
   @override
   Widget build(BuildContext context) {
@@ -1006,9 +1025,7 @@ class _FireBar extends StatelessWidget {
                 style: ElevatedButton.styleFrom(
                   padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
                 ),
-                onPressed: canFire
-                    ? onFireKot
-                    : (order.canBill && !isBusy ? onBillAction : null),
+                onPressed: canFire ? onFireKot : null,
                 icon: isBusy
                     ? const SizedBox(
                         width: 18,
@@ -1021,16 +1038,14 @@ class _FireBar extends StatelessWidget {
                     : Icon(
                         canFire
                             ? Icons.local_fire_department_rounded
-                            : Icons.receipt_long_rounded,
+                            : Icons.check_circle_outline_rounded,
                       ),
                 label: FittedBox(
                   fit: BoxFit.scaleDown,
                   child: Text(
                     isBusy
                         ? 'WORKING...'
-                        : (canFire
-                            ? 'SEND TO KOT ($pendingQty)'
-                            : 'BILL THIS ORDER'),
+                        : (canFire ? 'SEND TO KOT ($pendingQty)' : 'SENT TO KOT'),
                   ),
                 ),
               ),
